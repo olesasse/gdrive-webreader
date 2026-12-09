@@ -34,10 +34,12 @@ Node.js 22+ and npm are required. On Ubuntu the `nodejs` and `npm` packages sati
 
 ```bash
 npm install
-./format-lint.sh          # fail if formatting or lint is wrong
-./format-lint.sh --fix    # rewrite formatting and apply lint fixes
+./format-lint.sh          # formatting, lint, dependency advisories, and tokens
+./format-lint.sh --fix    # rewrite formatting and apply lint fixes, then scan
 ./smoke.sh                # unit tests, then the folder-picker smoke test
 ```
+
+`./format-lint.sh` scans every commit and uncommitted file for tokens, then runs `npm audit`. The audit needs network access. Advisories that are only in the clasp dev tool, and whose only suggested fix is an old clasp release, are listed in [`scripts/dev-audit-allowlist.json`](scripts/dev-audit-allowlist.json). A new advisory, or one of those advisories reaching a production dependency, still fails the scan.
 
 Commits run the format and lint check. Enable that hook once per clone:
 

@@ -33,14 +33,21 @@ if "<?" in rendered:
 PY
 }
 
+run_scans() {
+  node scripts/scan-tokens.mjs
+  node scripts/scan-audit.mjs
+}
+
 if [[ "${1:-}" == "--fix" ]]; then
   node_modules/.bin/prettier --write .
   assemble_page
   node_modules/.bin/eslint --fix .
+  run_scans
 elif [[ $# -eq 0 ]]; then
   node_modules/.bin/prettier --check .
   assemble_page
   node_modules/.bin/eslint .
+  run_scans
 else
   echo "Usage: ./format-lint.sh [--fix]" >&2
   exit 1

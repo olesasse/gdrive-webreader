@@ -1,5 +1,7 @@
 node_modules
 .lint
+__pycache__/
+*.pyc
 .clasp.json
 .clasprc.json
 .cursor

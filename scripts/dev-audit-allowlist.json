@@ -1,0 +1,10 @@
+{
+  "note": "These advisories are only reachable through the devDependency @google/clasp. npm audit's suggested fix downgrades clasp to 2.5.0. The scanner still fails if any of them show up in a production install, and if a new advisory appears.",
+  "advisories": [
+    "GHSA-3g3m-2fjr-6pw4",
+    "GHSA-c6wh-w8c3-cv3g",
+    "GHSA-c859-jr93-m5j4",
+    "GHSA-g3hv-75wg-m249",
+    "GHSA-mrhx-c7xc-m3w5"
+  ]
+}
