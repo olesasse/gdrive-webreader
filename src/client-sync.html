@@ -1,0 +1,611 @@
+/**
+ * Per-book last-write-wins sync.
+ * A newer updatedAt wins. Equal timestamps keep the remote locator.
+ * Remote books this device does not know stay in the file.
+ * Only books in the current folder are pushed.
+ */
+
+function cloneJson(value) {
+  if (value == null) return value;
+  return JSON.parse(JSON.stringify(value));
+}
+
+function isPdfPosition(record) {
+  const locator = record && record.locator ? record.locator : {};
+  return (
+    record?.format === 'pdf' ||
+    locator.type === 'pdf-scroll' ||
+    (typeof locator.page === 'number' && !locator.cfi)
+  );
+}
+
+function positionMeaningfullyChanged(prev, next) {
+  if (!prev || !next) return true;
+  const a = prev.locator || {};
+  const b = next.locator || {};
+  const aPdf = isPdfPosition(prev);
+  const bPdf = isPdfPosition(next);
+  if (aPdf !== bPdf) return true;
+  if (aPdf) {
+    if (Number(a.page || 1) !== Number(b.page || 1)) return true;
+    if (Number(a.column || 0) !== Number(b.column || 0)) return true;
+    if ((a.viewMode || 'single') !== (b.viewMode || 'single')) return true;
+    if (Math.abs(Number(a.offsetY || 0) - Number(b.offsetY || 0)) > 0.02) return true;
+    return false;
+  }
+  return String(a.cfi || '') !== String(b.cfi || '');
+}
+
+function positionSignature(state) {
+  if (!state) return '';
+  return [
+    state.bookHash,
+    Number(state.percentage || 0),
+    JSON.stringify(state.locator || null),
+  ].join('|');
+}
+
+function normalizeRemoteState(data) {
+  const remote = data && typeof data === 'object' ? data : {};
+  const books =
+    remote.books && typeof remote.books === 'object' && !Array.isArray(remote.books)
+      ? remote.books
+      : {};
+  return {
+    schemaVersion: 1,
+    contentRevision: Number(remote.contentRevision || 0),
+    updatedAt: Number(remote.updatedAt || 0),
+    lastOpenedBookHash: remote.lastOpenedBookHash || null,
+    lastOpenedAt: remote.lastOpenedAt || null,
+    books: books,
+  };
+}
+
+function localRecordFrom(bookHash, source, meta) {
+  return {
+    bookHash: bookHash,
+    title: (meta && meta.title) || source.title || null,
+    format: source.format || (meta && meta.format) || 'pdf',
+    locator: source.locator ? cloneJson(source.locator) : null,
+    displayPosition: source.displayPosition || '',
+    percentage: Number(source.percentage || 0),
+    updatedAt: Number(source.updatedAt || 0),
+    deviceId: source.deviceId || '',
+    dirty: false,
+  };
+}
+
+function remoteBookFrom(record, meta, previous) {
+  return {
+    fileId: (meta && meta.fileId) || (previous && previous.fileId) || '',
+    fileName: (meta && meta.fileName) || (previous && previous.fileName) || '',
+    title: (meta && meta.title) || record.title || (previous && previous.title) || null,
+    format: record.format || (meta && meta.format) || (previous && previous.format) || 'pdf',
+    locator: record.locator ? cloneJson(record.locator) : null,
+    displayPosition: record.displayPosition || (previous && previous.displayPosition) || '',
+    percentage: Number(record.percentage || 0),
+    updatedAt: Number(record.updatedAt || 0),
+    deviceId: record.deviceId || (previous && previous.deviceId) || '',
+  };
+}
+
+/**
+ * @return {{
+ *   books: Object,
+ *   adopted: Array,
+ *   stagedBooks: Object,
+ *   needsWrite: boolean,
+ *   lastOpenedBookHash: *,
+ *   lastOpenedAt: *
+ * }}
+ */
+function mergeReadingState(options) {
+  const remote = normalizeRemoteState(options.remoteState);
+  const remoteBooks = remote.books;
+  const libraryByHash = new Map((options.libraryBooks || []).map((book) => [book.bookHash, book]));
+  const localByHash = new Map(
+    (options.localPositions || []).map((position) => [position.bookHash, position]),
+  );
+  const books = Object.assign({}, remoteBooks);
+  const adopted = [];
+  const stagedBooks = {};
+  let needsWrite = false;
+  const hashes = new Set([
+    ...Object.keys(remoteBooks),
+    ...(options.localPositions || []).map((position) => position.bookHash),
+  ]);
+
+  hashes.forEach((hash) => {
+    const local = localByHash.get(hash) || null;
+    const remoteBook = remoteBooks[hash] || null;
+    const inLibrary = libraryByHash.has(hash);
+    const meta = libraryByHash.get(hash) || null;
+    const localTime = Number((local && local.updatedAt) || 0);
+    const remoteTime = Number((remoteBook && remoteBook.updatedAt) || 0);
+
+    if (local && remoteBook && localTime === remoteTime) {
+      if (!inLibrary) return;
+      const samePlace = !positionMeaningfullyChanged(local, remoteBook);
+      const localPct = Number(local.percentage || 0);
+      const remotePct = Number(remoteBook.percentage || 0);
+      if (samePlace && localPct > remotePct) {
+        const record = localRecordFrom(hash, local, meta);
+        record.updatedAt = remoteTime;
+        record.dirty = false;
+        const staged = remoteBookFrom(record, meta, remoteBook);
+        books[hash] = staged;
+        stagedBooks[hash] = staged;
+        adopted.push(record);
+        needsWrite = true;
+      } else {
+        adopted.push(localRecordFrom(hash, remoteBook, meta));
+      }
+      return;
+    }
+
+    if (local && inLibrary && (!remoteBook || localTime > remoteTime)) {
+      const record = localRecordFrom(hash, local, meta);
+      record.deviceId = local.deviceId || options.deviceId || '';
+      record.dirty = true;
+      const staged = remoteBookFrom(record, meta, remoteBook);
+      books[hash] = staged;
+      stagedBooks[hash] = staged;
+      needsWrite = true;
+      return;
+    }
+
+    if (remoteBook && inLibrary) {
+      adopted.push(localRecordFrom(hash, remoteBook, meta));
+    }
+  });
+
+  const remoteOpenedAt = Number(remote.lastOpenedAt || 0);
+  const localOpenedAt = Number(options.lastOpenedLocalAt || 0);
+  let lastOpenedBookHash = remote.lastOpenedBookHash || null;
+  let lastOpenedAt = remote.lastOpenedAt || null;
+  if (localOpenedAt > remoteOpenedAt && options.activeBookHash) {
+    lastOpenedBookHash = options.activeBookHash;
+    lastOpenedAt = localOpenedAt;
+    needsWrite = true;
+  }
+
+  return {
+    books: books,
+    adopted: adopted,
+    stagedBooks: stagedBooks,
+    needsWrite: needsWrite,
+    lastOpenedBookHash: lastOpenedBookHash,
+    lastOpenedAt: lastOpenedAt,
+  };
+}
+
+function writesLanded(verifyBooks, stagedBooks) {
+  const books = verifyBooks || {};
+  return Object.keys(stagedBooks || {}).every((hash) => {
+    const got = books[hash];
+    const want = stagedBooks[hash];
+    if (!got || !want) return false;
+    if (Number(got.updatedAt) !== Number(want.updatedAt)) return false;
+    return JSON.stringify(got.locator || null) === JSON.stringify(want.locator || null);
+  });
+}
+
+function formatSyncTime(date) {
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+ReaderApp.prototype.setSyncStatus = function (text) {
+  const el = document.getElementById('sync-status-text');
+  if (el) el.textContent = text;
+};
+
+ReaderApp.prototype.seedFromRecord = function (record) {
+  if (!record) {
+    this.currentVolatileState = null;
+    this.lastLocalSavedSignature = null;
+    return;
+  }
+  this.currentVolatileState = {
+    bookHash: record.bookHash,
+    format: record.format,
+    locator: record.locator ? cloneJson(record.locator) : null,
+    displayPosition: record.displayPosition || '',
+    percentage: Number(record.percentage || 0),
+    updatedAt: Number(record.updatedAt || 0),
+  };
+  this.lastLocalSavedSignature = positionSignature(this.currentVolatileState);
+  this.sessionMovedAt = Number(record.updatedAt || 0);
+};
+
+ReaderApp.prototype.scheduleLocalCheckpoint = function () {
+  clearTimeout(this._localCheckpointTimer);
+  this._localCheckpointTimer = setTimeout(() => {
+    this.checkpointVolatilePositionToLocal().catch(() => {});
+  }, 1000);
+};
+
+ReaderApp.prototype.captureReadingPosition = function (next) {
+  if (this.positionCaptureSuspended || !this.activeBookHash || !next) return;
+  const prev =
+    this.currentVolatileState && this.currentVolatileState.bookHash === this.activeBookHash
+      ? this.currentVolatileState
+      : null;
+  let percentage = Number(next.percentage || 0);
+  let displayPosition = next.displayPosition || '';
+  if (
+    next.format !== 'pdf' &&
+    !this.epubLocationsReady &&
+    percentage === 0 &&
+    prev &&
+    Number(prev.percentage) > 0
+  ) {
+    percentage = Number(prev.percentage);
+    displayPosition = prev.displayPosition || displayPosition;
+  }
+  const candidate = {
+    bookHash: this.activeBookHash,
+    format: next.format || (prev && prev.format) || 'pdf',
+    locator: next.locator,
+    displayPosition: displayPosition,
+    percentage: percentage,
+    updatedAt: prev ? Number(prev.updatedAt || 0) : Date.now(),
+  };
+  const changed = !prev || positionMeaningfullyChanged(prev, candidate);
+  if (changed && !next.force && Date.now() < (this.ignoreCaptureUntil || 0)) return;
+  if (!changed) {
+    if (
+      prev &&
+      (prev.percentage !== candidate.percentage ||
+        prev.displayPosition !== candidate.displayPosition)
+    ) {
+      this.currentVolatileState = Object.assign({}, candidate, { updatedAt: prev.updatedAt });
+      this.scheduleLocalCheckpoint();
+    }
+    return;
+  }
+  candidate.updatedAt = Date.now();
+  this.sessionMovedAt = candidate.updatedAt;
+  this.currentVolatileState = candidate;
+  this.scheduleLocalCheckpoint();
+};
+
+ReaderApp.prototype.checkpointVolatilePositionToLocal = async function () {
+  clearTimeout(this._localCheckpointTimer);
+  if (!this.currentVolatileState || !this.activeFolderId || this.positionCaptureSuspended)
+    return false;
+  const state = this.currentVolatileState;
+  if (state.bookHash !== this.activeBookHash) return false;
+  const signature = positionSignature(state);
+  if (signature === this.lastLocalSavedSignature) return false;
+  const book = this.libraryBooks.get(state.bookHash);
+  const record = {
+    bookHash: state.bookHash,
+    title: (book && book.title) || null,
+    format: state.format,
+    locator: state.locator ? cloneJson(state.locator) : null,
+    displayPosition: state.displayPosition,
+    percentage: Number(state.percentage || 0),
+    updatedAt: state.updatedAt || Date.now(),
+    deviceId: this.deviceId,
+    dirty: true,
+  };
+  await this.db.putScoped(STORE.positions, this.activeFolderId, record);
+  this.lastLocalSavedSignature = signature;
+  if (book) {
+    book.position = record;
+    this.renderLibraryGrid();
+  }
+  return true;
+};
+
+ReaderApp.prototype.discoverAndSyncLibrary = async function ({ isInitialSync = false } = {}) {
+  if (!this.activeFolderId) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    this.setSyncStatus('Offline (progress saved on this device)');
+    return;
+  }
+  this.setSyncStatus('Scanning Drive folder...');
+  const files = await this.drive.listFolderContents(this.activeFolderId);
+  const stateFile = pickStateFile(files);
+  this.stateFileId = stateFile ? stateFile.id : null;
+
+  const seen = new Set();
+  const docFiles = files.filter((file) => getFormatFromName(file.name));
+  for (const docFile of docFiles) {
+    const bookHash = docFile.md5Checksum || docFile.id;
+    seen.add(bookHash);
+    const existing = this.libraryBooks.get(bookHash) || {};
+    const localPos = await this.db.getByFolder(STORE.positions, this.activeFolderId, bookHash);
+    const localThumb = await this.db.getByFolder(STORE.thumbnails, this.activeFolderId, bookHash);
+    const localFile = await this.db.getByFolder(STORE.files, this.activeFolderId, bookHash);
+    this.libraryBooks.set(bookHash, {
+      bookHash: bookHash,
+      fileId: docFile.id,
+      fileName: docFile.name,
+      title:
+        (localFile && localFile.title) ||
+        (localThumb && localThumb.title) ||
+        (localPos && localPos.title) ||
+        existing.title ||
+        null,
+      format: getFormatFromName(docFile.name),
+      size: Number(docFile.size || 0),
+      thumbnailLink: docFile.thumbnailLink || null,
+      cached: Boolean(localFile && localFile.blob),
+      thumbnailDataUrl: localThumb ? localThumb.dataUrl : existing.thumbnailDataUrl || null,
+      position: localPos || existing.position || null,
+    });
+  }
+  for (const hash of Array.from(this.libraryBooks.keys())) {
+    if (!seen.has(hash)) this.libraryBooks.delete(hash);
+  }
+  this.renderLibraryGrid();
+  await this.syncWithDrive({ reason: 'discover' });
+  if (!isInitialSync) {
+    this.prefetchDriveThumbnails().catch(() => {});
+    this.prefetchAllDocumentsOffline().catch(() => {});
+  }
+};
+
+ReaderApp.prototype.syncWithDrive = async function (options = {}) {
+  if (this._syncPromise) {
+    this._syncAgain = true;
+    this._syncQueuedOptions = options;
+    return this._syncPromise;
+  }
+  do {
+    this._syncAgain = false;
+    const opts = this._syncQueuedOptions || options;
+    this._syncQueuedOptions = null;
+    this._syncPromise = this._runSync(opts);
+    try {
+      await this._syncPromise;
+    } finally {
+      this._syncPromise = null;
+    }
+    options = this._syncQueuedOptions || options;
+  } while (this._syncAgain);
+};
+
+ReaderApp.prototype._runSync = async function () {
+  if (!this.activeFolderId) return;
+  await this.checkpointVolatilePositionToLocal();
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    this.setSyncStatus('Offline (progress saved on this device)');
+    return;
+  }
+  this.setSyncStatus('Syncing...');
+  try {
+    if (!this.stateFileId) {
+      const ensured = await this.drive.callAppsScript('ensureStateFile', this.activeFolderId);
+      this.stateFileId = ensured.id;
+    }
+    this._lastSyncConflict = false;
+    const jumped = await this._mergeAndWrite();
+    if (this._lastSyncConflict) return;
+    const nowStr = formatSyncTime(new Date());
+    if (jumped) this.setSyncStatus('Position from another device at ' + nowStr);
+    else this.setSyncStatus('Synced at ' + nowStr);
+  } catch (err) {
+    console.error('Sync failed:', err);
+    this.setSyncStatus('Sync failed (progress saved on this device)');
+  }
+};
+
+ReaderApp.prototype._mergeAndWrite = async function () {
+  let jumped = false;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    let downloaded;
+    try {
+      downloaded = await this.drive.downloadState(this.stateFileId);
+    } catch (err) {
+      if (err && err.status === 404 && attempt === 0) {
+        this.stateFileId = null;
+        this.lastEtag = null;
+        const ensured = await this.drive.callAppsScript('ensureStateFile', this.activeFolderId);
+        this.stateFileId = ensured.id;
+        continue;
+      }
+      throw err;
+    }
+
+    const remote = normalizeRemoteState(downloaded.data);
+    await this.checkpointVolatilePositionToLocal();
+    const localPositions = await this.db.allInFolder(STORE.positions, this.activeFolderId);
+    const merged = mergeReadingState({
+      remoteState: remote,
+      localPositions: localPositions,
+      libraryBooks: Array.from(this.libraryBooks.values()).map((book) => ({
+        bookHash: book.bookHash,
+        fileId: book.fileId,
+        fileName: book.fileName,
+        title: book.title,
+        format: book.format,
+      })),
+      deviceId: this.deviceId,
+      activeBookHash: this.activeBookHash,
+      lastOpenedLocalAt: this.lastOpenedLocalAt,
+    });
+
+    for (const record of merged.adopted) {
+      const current = await this.db.getByFolder(
+        STORE.positions,
+        this.activeFolderId,
+        record.bookHash,
+      );
+      if (current && Number(current.updatedAt) > Number(record.updatedAt)) continue;
+      await this.db.putScoped(STORE.positions, this.activeFolderId, record);
+      const book = this.libraryBooks.get(record.bookHash);
+      if (book) {
+        book.position = record;
+        if (record.title && !book.title) book.title = record.title;
+      }
+    }
+    if (merged.adopted.length) this.renderLibraryGrid();
+
+    if (
+      !this.activeBookHash &&
+      merged.lastOpenedBookHash &&
+      this.libraryBooks.has(merged.lastOpenedBookHash)
+    ) {
+      this.activeBookHash = merged.lastOpenedBookHash;
+      await this.db.setConfig('activeBookHash', this.activeBookHash);
+    }
+
+    const activeAdopted = merged.adopted.find((record) => record.bookHash === this.activeBookHash);
+    if (activeAdopted) {
+      const didJump = await this.applyRemoteToOpenBook(activeAdopted);
+      if (didJump) jumped = true;
+    }
+
+    this.lastEtag = downloaded.etag || null;
+    const snapshot = {
+      schemaVersion: 1,
+      contentRevision: remote.contentRevision,
+      updatedAt: remote.updatedAt,
+      lastOpenedBookHash: merged.lastOpenedBookHash,
+      lastOpenedAt: merged.lastOpenedAt,
+      books: merged.books,
+    };
+    this.lastRemoteState = snapshot;
+
+    if (!merged.needsWrite) return jumped;
+
+    const payload = {
+      schemaVersion: 1,
+      contentRevision: remote.contentRevision + 1,
+      updatedAt: Date.now(),
+      lastOpenedBookHash: merged.lastOpenedBookHash,
+      lastOpenedAt: merged.lastOpenedAt,
+      books: merged.books,
+    };
+
+    try {
+      const patched = await this.drive.patchJsonFile(this.stateFileId, payload, {
+        etag: downloaded.etag,
+      });
+      if (patched.etag) this.lastEtag = patched.etag;
+    } catch (err) {
+      if (err && err.status === 412) continue;
+      throw err;
+    }
+
+    const verify = await this.drive.downloadState(this.stateFileId);
+    const verified = normalizeRemoteState(verify.data);
+    this.lastEtag = verify.etag || this.lastEtag;
+    this.lastRemoteState = verified;
+    if (!writesLanded(verified.books, merged.stagedBooks)) continue;
+
+    for (const hash of Object.keys(merged.stagedBooks)) {
+      const local = await this.db.getByFolder(STORE.positions, this.activeFolderId, hash);
+      if (!local) continue;
+      if (Number(local.updatedAt) !== Number(merged.stagedBooks[hash].updatedAt)) continue;
+      local.dirty = false;
+      await this.db.put(STORE.positions, local);
+    }
+    return jumped;
+  }
+  this._lastSyncConflict = true;
+  this.setSyncStatus('Sync conflicted (will retry)');
+  return jumped;
+};
+
+ReaderApp.prototype.applyRemoteToOpenBook = async function (record) {
+  if (!record || record.bookHash !== this.activeBookHash) return false;
+  if (this.openingBook) return false;
+  if (this.sessionMovedAt > Number(record.updatedAt || 0)) return false;
+  const book = this.libraryBooks.get(record.bookHash);
+  if (!book) return false;
+  const current = this.currentVolatileState;
+  if (
+    current &&
+    current.bookHash === record.bookHash &&
+    !positionMeaningfullyChanged(current, record)
+  ) {
+    return false;
+  }
+  const viewerOpen = book.format === 'pdf' ? !!this.pdfDoc : !!this.foliateView;
+  if (!viewerOpen) return false;
+
+  this.positionCaptureSuspended = true;
+  try {
+    await this.repositionOpenBook(book, record);
+    this.seedFromRecord(record);
+    this.ignoreCaptureUntil = Date.now() + 500;
+    const corner =
+      book.format === 'pdf'
+        ? 'Page ' + (record.locator && record.locator.page ? record.locator.page : 1)
+        : Math.round(Number(record.percentage || 0) * 100) + '%';
+    this.updatePositionReadout(
+      record.displayPosition || 'Position from another device',
+      Number(record.percentage || 0),
+      corner,
+    );
+    return true;
+  } finally {
+    this.positionCaptureSuspended = false;
+  }
+};
+
+ReaderApp.prototype.flushKeepalive = function () {
+  if (!this.stateFileId || !this.lastEtag || !this.lastRemoteState || !this.currentVolatileState)
+    return;
+  if (this.positionCaptureSuspended) return;
+  const vol = this.currentVolatileState;
+  const payload = cloneJson(this.lastRemoteState);
+  if (!payload.books || typeof payload.books !== 'object') payload.books = {};
+  const remoteBook = payload.books[vol.bookHash];
+  if (Number(vol.updatedAt || 0) <= Number((remoteBook && remoteBook.updatedAt) || 0)) return;
+  const meta = this.libraryBooks.get(vol.bookHash);
+  if (!meta) return;
+  const record = {
+    bookHash: vol.bookHash,
+    title: meta.title || null,
+    format: vol.format,
+    locator: vol.locator,
+    displayPosition: vol.displayPosition,
+    percentage: vol.percentage,
+    updatedAt: vol.updatedAt,
+    deviceId: this.deviceId,
+  };
+  payload.books[vol.bookHash] = remoteBookFrom(record, meta, remoteBook);
+  payload.schemaVersion = 1;
+  payload.contentRevision = Number(payload.contentRevision || 0) + 1;
+  payload.updatedAt = Date.now();
+  payload.lastOpenedBookHash = this.activeBookHash || payload.lastOpenedBookHash || null;
+  payload.lastOpenedAt = Date.now();
+  this.drive.patchKeepalive(this.stateFileId, payload, this.lastEtag);
+  this.checkpointVolatilePositionToLocal().catch(() => {});
+};
+
+ReaderApp.prototype.startTimersAndLifecycleHooks = function () {
+  setInterval(() => {
+    this.syncWithDrive({ reason: 'interval' }).catch(() => {});
+  }, UPDATE_INTERVAL_MS);
+
+  window.addEventListener('online', () => {
+    clearTimeout(this._onlineTimer);
+    this._onlineTimer = setTimeout(() => {
+      this.discoverAndSyncLibrary({ isInitialSync: false }).catch((err) => {
+        console.warn('Reconnect sync failed:', err);
+        this.setSyncStatus('Sync failed (progress saved on this device)');
+      });
+    }, 400);
+  });
+
+  window.addEventListener('offline', () => {
+    this.setSyncStatus('Offline (progress saved on this device)');
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      this.syncWithDrive({ reason: 'hidden' }).catch(() => {});
+    } else {
+      this.syncWithDrive({ reason: 'visible' }).catch(() => {});
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    this.flushKeepalive();
+  });
+};

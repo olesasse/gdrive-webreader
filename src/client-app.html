@@ -1,0 +1,1218 @@
+/**
+ * Reader UI, PDF and EPUB viewers, and startup.
+ * Sync methods are added to ReaderApp by client-sync.html, which must
+ * be included after this class and before boot().
+ */
+const CDN_HOST = 'https://' + 'cdn.jsdelivr.net';
+const pdfjsLib = window.pdfjsLib || window['pdfjs-dist/build/pdf'];
+if (pdfjsLib) {
+  const workerUrl = CDN_HOST + '/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+  const workerBlob = new Blob(['importScripts("' + workerUrl + '");'], {
+    type: 'application/javascript',
+  });
+  pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(workerBlob);
+}
+
+class ReaderApp {
+  constructor() {
+    this.db = new LocalReaderDB();
+    this.drive = new DriveClient();
+
+    this.activeFolderId = null;
+    this.activeFolderName = null;
+    this.stateFileId = null;
+    this.deviceId = null;
+
+    this.libraryBooks = new Map();
+    this.activeBookHash = null;
+    this.activeFormat = null;
+
+    this.pdfDoc = null;
+    this.pdfViewMode = 'single';
+    this.pdfPageViewports = {};
+    this.pdfRenderedPages = new Set();
+    this.pdfRenderingPages = new Set();
+
+    this.foliateView = null;
+    this.epubLocationsReady = false;
+
+    this.currentVolatileState = null;
+    this.lastLocalSavedSignature = null;
+    this.sessionMovedAt = 0;
+    this.positionCaptureSuspended = false;
+    this.ignoreCaptureUntil = 0;
+    this.openingBook = false;
+    this.lastOpenedLocalAt = 0;
+    this.lastRemoteState = null;
+    this.lastEtag = null;
+
+    this._syncPromise = null;
+    this._syncAgain = false;
+    this._syncQueuedOptions = null;
+    this._localCheckpointTimer = null;
+    this._onlineTimer = null;
+  }
+
+  async getScopedPosition(bookHash) {
+    if (!this.activeFolderId || !bookHash) return null;
+    return this.db.getByFolder(STORE.positions, this.activeFolderId, bookHash);
+  }
+
+  async start() {
+    window.bootLog('Starting the reader.');
+    await this.db.init();
+    window.bootLog('Local database is open.');
+
+    this.deviceId = await this.db.getConfig('deviceId');
+    if (!this.deviceId) {
+      this.deviceId =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+              const r = (Math.random() * 16) | 0;
+              return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+            });
+      await this.db.setConfig('deviceId', this.deviceId);
+    }
+
+    this.bindUIEvents();
+    this.startTimersAndLifecycleHooks();
+
+    window.bootLog('Checking for a saved library folder.');
+    this.activeFolderId = await this.db.getConfig('activeFolderId');
+    this.activeFolderName = (await this.db.getConfig('activeFolderName')) || 'Library Folder';
+    this.activeBookHash = await this.db.getConfig('activeBookHash');
+
+    if (!this.activeFolderId) {
+      window.bootLog('No library folder saved. Opening the folder picker.');
+      document.getElementById('startup-title').textContent = 'Welcome to Drive Web Reader';
+      document.getElementById('startup-subtitle').textContent =
+        'Select a Google Drive folder to begin.';
+      this.openFolderModal();
+      return;
+    }
+
+    document.getElementById('active-folder-badge').textContent = this.activeFolderName;
+    window.bootLog('Loading books saved on this device.');
+    await this.hydrateFromLocalCache();
+
+    try {
+      window.bootLog('Syncing the library with Drive.');
+      await this.discoverAndSyncLibrary({ isInitialSync: true });
+    } catch (err) {
+      console.warn('Initial sync failed:', err);
+      this.setSyncStatus('Offline - using saved books');
+    }
+
+    const resume = this.activeBookHash && this.libraryBooks.get(this.activeBookHash);
+    if (resume && (resume.format === 'pdf' || resume.format === 'epub')) {
+      window.bootLog('Opening the last book.');
+      await this.openBook(this.activeBookHash, { fromAutoResume: true });
+    } else {
+      window.bootLog('Showing the library.');
+      this.openFullscreenMenu();
+    }
+    this.prefetchDriveThumbnails().catch(() => {});
+    this.prefetchAllDocumentsOffline().catch(() => {});
+  }
+
+  async hydrateFromLocalCache() {
+    const cachedFiles = await this.db.allInFolder(STORE.files, this.activeFolderId);
+    const cachedPositions = await this.db.allInFolder(STORE.positions, this.activeFolderId);
+    const cachedThumbs = await this.db.allInFolder(STORE.thumbnails, this.activeFolderId);
+    const posMap = new Map(cachedPositions.map((p) => [p.bookHash, p]));
+    const thumbMap = new Map(cachedThumbs.map((t) => [t.bookHash, t]));
+
+    for (const file of cachedFiles) {
+      const thumbRec = thumbMap.get(file.bookHash) || null;
+      this.libraryBooks.set(file.bookHash, {
+        bookHash: file.bookHash,
+        fileId: file.fileId,
+        fileName: file.fileName,
+        title:
+          file.title ||
+          (thumbRec && thumbRec.title) ||
+          (posMap.get(file.bookHash) && posMap.get(file.bookHash).title) ||
+          null,
+        format: getFormatFromName(file.fileName) || 'pdf',
+        size: file.size,
+        cached: true,
+        thumbnailDataUrl: thumbRec ? thumbRec.dataUrl : null,
+        position: posMap.get(file.bookHash) || null,
+      });
+    }
+
+    for (const [bookHash, book] of this.libraryBooks.entries()) {
+      if ((book.thumbnailDataUrl && book.title) || !book.cached) continue;
+      const cachedFile = cachedFiles.find((item) => item.bookHash === bookHash);
+      if (!cachedFile || !cachedFile.blob) continue;
+      if (book.format === 'pdf') this.generateLocalPdfThumbnail(bookHash, cachedFile.blob);
+      else if (book.format === 'epub') this.generateLocalEpubThumbnail(bookHash, cachedFile.blob);
+    }
+    this.renderLibraryGrid();
+  }
+
+  async prefetchDriveThumbnails() {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    for (const [bookHash, book] of this.libraryBooks.entries()) {
+      if (book.thumbnailDataUrl || !book.thumbnailLink) continue;
+      try {
+        const res = await this.drive.fetchWithAuth(book.thumbnailLink);
+        if (!res.ok) continue;
+        const blob = await res.blob();
+        const dataUrl = await blobToDataUrl(blob);
+        book.thumbnailDataUrl = dataUrl;
+        await this.db.putScoped(STORE.thumbnails, this.activeFolderId, {
+          bookHash: bookHash,
+          dataUrl: dataUrl,
+          title: book.title || null,
+          source: 'drive',
+          updatedAt: Date.now(),
+        });
+        this.renderLibraryGrid();
+      } catch (err) {
+        console.warn('Thumbnail fetch failed for', book.fileName, err);
+      }
+    }
+  }
+
+  async prefetchAllDocumentsOffline() {
+    const total = this.libraryBooks.size;
+    let cachedCount = Array.from(this.libraryBooks.values()).filter((book) => book.cached).length;
+    const statusEl = document.getElementById('offline-cache-status');
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      statusEl.textContent = 'Offline Cache: ' + cachedCount + '/' + total + ' (offline)';
+      return;
+    }
+    statusEl.textContent = 'Offline Cache: ' + cachedCount + '/' + total;
+
+    for (const [bookHash, book] of this.libraryBooks.entries()) {
+      if (book.cached) continue;
+      try {
+        statusEl.textContent =
+          'Caching ' + book.fileName + ' (' + cachedCount + '/' + total + ')...';
+        const blob = await this.drive.downloadBlob(book.fileId);
+        await this.db.putScoped(STORE.files, this.activeFolderId, {
+          bookHash: bookHash,
+          fileId: book.fileId,
+          fileName: book.fileName,
+          mimeType: blob.type,
+          blob: blob,
+          cachedAt: Date.now(),
+          size: blob.size,
+          title: book.title || null,
+        });
+        book.cached = true;
+        cachedCount += 1;
+        statusEl.textContent = 'Offline Cache: ' + cachedCount + '/' + total;
+        if (!book.thumbnailDataUrl || !book.title) {
+          if (book.format === 'pdf') await this.generateLocalPdfThumbnail(bookHash, blob);
+          else if (book.format === 'epub') await this.generateLocalEpubThumbnail(bookHash, blob);
+        }
+        this.renderLibraryGrid();
+      } catch (err) {
+        console.error('Failed caching file offline:', book.fileName, err);
+      }
+    }
+
+    for (const [bookHash, book] of this.libraryBooks.entries()) {
+      if (!book.cached || (book.thumbnailDataUrl && book.title)) continue;
+      const rec = await this.db.getByFolder(STORE.files, this.activeFolderId, bookHash);
+      if (!rec || !rec.blob) continue;
+      if (book.format === 'pdf') await this.generateLocalPdfThumbnail(bookHash, rec.blob);
+      else if (book.format === 'epub') await this.generateLocalEpubThumbnail(bookHash, rec.blob);
+      this.renderLibraryGrid();
+    }
+    statusEl.textContent = 'Offline Ready (' + cachedCount + '/' + total + ' cached)';
+  }
+
+  async extractPdfTitle(pdf, page1, fallbackFileName) {
+    try {
+      const meta = await pdf.getMetadata().catch(() => null);
+      const rawMetaTitle =
+        meta && meta.info && meta.info.Title ? String(meta.info.Title).trim() : '';
+      const isJunkMetaTitle =
+        !rawMetaTitle ||
+        rawMetaTitle.length < 4 ||
+        /\.(pdf|tex|dvi|doc|docx)$/i.test(rawMetaTitle) ||
+        /^untitled/i.test(rawMetaTitle) ||
+        /^microsoft word/i.test(rawMetaTitle) ||
+        /^arxiv:/i.test(rawMetaTitle);
+
+      if (!isJunkMetaTitle) return rawMetaTitle;
+
+      const textContent = await page1.getTextContent();
+      const vp = page1.getViewport({ scale: 1 });
+      const minY = vp.height * 0.5;
+      const maxY = vp.height * 0.94;
+      const items = ((textContent && textContent.items) || [])
+        .map((item) => {
+          const tr = item.transform || [1, 0, 0, 1, 0, 0];
+          return {
+            str: String(item.str || '').trim(),
+            fontSize: Math.hypot(tr[2], tr[3]) || Math.abs(tr[0]) || Number(item.height) || 0,
+            x: tr[4] || 0,
+            y: tr[5] || 0,
+          };
+        })
+        .filter(
+          (item) =>
+            item.str.length > 0 &&
+            item.y >= minY &&
+            item.y <= maxY &&
+            !/^(arxiv|proceedings|permission|copyright|vol\.|issn|isbn|doi)/i.test(item.str),
+        );
+
+      if (items.length > 0) {
+        const maxFont = Math.max.apply(
+          null,
+          items.map((item) => item.fontSize),
+        );
+        const titleItems = items
+          .filter((item) => item.fontSize >= maxFont * 0.88)
+          .sort((a, b) => (Math.abs(b.y - a.y) > 4 ? b.y - a.y : a.x - b.x));
+        const combined = titleItems
+          .map((item) => item.str)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (combined.length >= 4 && combined.length <= 220) return combined;
+      }
+    } catch (err) {
+      console.warn('PDF title extraction failed:', err);
+    }
+    return cleanFallbackTitle(fallbackFileName);
+  }
+
+  async generateLocalPdfThumbnail(bookHash, blob) {
+    if (!pdfjsLib || !this.activeFolderId) return;
+    try {
+      const book = this.libraryBooks.get(bookHash);
+      const arrayBuffer = await blob.arrayBuffer();
+      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      const page = await pdf.getPage(1);
+      const extractedTitle = await this.extractPdfTitle(pdf, page, book && book.fileName);
+      let dataUrl = (book && book.thumbnailDataUrl) || null;
+      if (!dataUrl) {
+        const vp = page.getViewport({ scale: 0.4 });
+        const canvas = document.createElement('canvas');
+        canvas.width = vp.width;
+        canvas.height = vp.height;
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+        dataUrl = canvas.toDataURL('image/webp', 0.8);
+      }
+      if (book) {
+        if (dataUrl) book.thumbnailDataUrl = dataUrl;
+        if (extractedTitle) book.title = extractedTitle;
+      }
+      await this.db.putScoped(STORE.thumbnails, this.activeFolderId, {
+        bookHash: bookHash,
+        dataUrl: dataUrl,
+        title: extractedTitle,
+        source: 'local',
+        updatedAt: Date.now(),
+      });
+      const fileRec = await this.db.getByFolder(STORE.files, this.activeFolderId, bookHash);
+      if (fileRec && extractedTitle && fileRec.title !== extractedTitle) {
+        fileRec.title = extractedTitle;
+        await this.db.put(STORE.files, fileRec);
+      }
+      this.renderLibraryGrid();
+    } catch (err) {
+      console.warn('Local PDF thumbnail skipped:', err);
+    }
+  }
+
+  async generateLocalEpubThumbnail(bookHash, blob) {
+    if (!this.activeFolderId) return;
+    try {
+      const book = this.libraryBooks.get(bookHash);
+      const arrayBuffer = await blob.arrayBuffer();
+      let dataUrl = (book && book.thumbnailDataUrl) || null;
+      let extractedTitle = (book && book.title) || null;
+
+      if (window.ePub) {
+        const epubBook = window.ePub(arrayBuffer);
+        await epubBook.ready;
+        const meta = await epubBook.loaded.metadata.catch(() => null);
+        if (meta && meta.title && String(meta.title).trim())
+          extractedTitle = String(meta.title).trim();
+        if (!dataUrl) {
+          const coverUrl = await epubBook.coverUrl();
+          if (coverUrl) {
+            const res = await fetch(coverUrl);
+            dataUrl = await blobToDataUrl(await res.blob());
+          }
+        }
+      }
+
+      if ((!dataUrl || !extractedTitle) && window.JSZip) {
+        const zip = await window.JSZip.loadAsync(arrayBuffer);
+        if (!extractedTitle) {
+          const opfFile = Object.keys(zip.files).find((name) => /\.opf$/i.test(name));
+          if (opfFile) {
+            const opfXml = await zip.file(opfFile).async('text');
+            const match = opfXml.match(/<dc:title[^>]*>([^<]+)<\/dc:title>/i);
+            if (match && match[1] && match[1].trim()) extractedTitle = match[1].trim();
+          }
+        }
+        if (!dataUrl) {
+          const imgFiles = Object.keys(zip.files).filter(
+            (name) => !zip.files[name].dir && /\.(jpe?g|png|webp)$/i.test(name),
+          );
+          const coverEntry = imgFiles.find((name) => /cover/i.test(name)) || imgFiles[0];
+          if (coverEntry) {
+            const uint8 = await zip.file(coverEntry).async('uint8array');
+            const ext = coverEntry.split('.').pop().toLowerCase();
+            const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+            dataUrl = await blobToDataUrl(new Blob([uint8], { type: mime }));
+          }
+        }
+      }
+
+      if (!extractedTitle) extractedTitle = cleanFallbackTitle(book && book.fileName);
+      if (book) {
+        if (dataUrl) book.thumbnailDataUrl = dataUrl;
+        if (extractedTitle) book.title = extractedTitle;
+      }
+      await this.db.putScoped(STORE.thumbnails, this.activeFolderId, {
+        bookHash: bookHash,
+        dataUrl: dataUrl,
+        title: extractedTitle,
+        source: 'local-epub',
+        updatedAt: Date.now(),
+      });
+      const fileRec = await this.db.getByFolder(STORE.files, this.activeFolderId, bookHash);
+      if (fileRec && extractedTitle && fileRec.title !== extractedTitle) {
+        fileRec.title = extractedTitle;
+        await this.db.put(STORE.files, fileRec);
+      }
+      this.renderLibraryGrid();
+    } catch (err) {
+      console.warn('Local EPUB thumbnail skipped:', err);
+    }
+  }
+
+  async openBook(bookHash) {
+    const book = this.libraryBooks.get(bookHash);
+    if (!book) return;
+    if (book.format !== 'pdf' && book.format !== 'epub') {
+      this.setSyncStatus('Only PDF and EPUB files can be opened');
+      return;
+    }
+
+    await this.checkpointVolatilePositionToLocal();
+    this.currentVolatileState = null;
+    this.lastLocalSavedSignature = null;
+    this.sessionMovedAt = 0;
+    this.openingBook = true;
+    this.positionCaptureSuspended = true;
+    this.epubLocationsReady = false;
+
+    this.activeBookHash = bookHash;
+    this.activeFormat = book.format;
+    await this.db.setConfig('activeBookHash', bookHash);
+
+    const empty = document.getElementById('empty-reader-state');
+    empty.style.display = 'flex';
+    document.getElementById('startup-title').textContent = 'Loading ' + book.fileName + '...';
+    document.getElementById('startup-subtitle').textContent = 'Restoring saved reading position...';
+
+    try {
+      let fileRecord = await this.db.getByFolder(STORE.files, this.activeFolderId, bookHash);
+      if (!fileRecord || !fileRecord.blob) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          throw new Error('This book is not cached on this device yet.');
+        }
+        const blob = await this.drive.downloadBlob(book.fileId);
+        fileRecord = {
+          bookHash: bookHash,
+          fileId: book.fileId,
+          fileName: book.fileName,
+          mimeType: blob.type,
+          blob: blob,
+          cachedAt: Date.now(),
+          size: blob.size,
+          title: book.title || null,
+        };
+        await this.db.putScoped(STORE.files, this.activeFolderId, fileRecord);
+        book.cached = true;
+      }
+
+      if (!book.thumbnailDataUrl || !book.title) {
+        if (book.format === 'pdf') this.generateLocalPdfThumbnail(bookHash, fileRecord.blob);
+        else this.generateLocalEpubThumbnail(bookHash, fileRecord.blob);
+      }
+
+      const savedPos = await this.getScopedPosition(bookHash);
+      book.position = savedPos;
+      document.getElementById('fullscreen-menu').classList.remove('open');
+      document.getElementById('active-doc-controls').style.display = 'flex';
+      document.getElementById('top-right-page-indicator').style.display = 'block';
+
+      const colBtn = document.getElementById('btn-toggle-pdf-cols');
+      if (book.format === 'pdf') {
+        this.pdfViewMode = (savedPos && savedPos.locator && savedPos.locator.viewMode) || 'single';
+        colBtn.style.display = 'inline-flex';
+        colBtn.textContent =
+          this.pdfViewMode === 'two-col' ? 'Layout: 2-Col Paper' : 'Layout: Full Page';
+        await this.openPdfContinuous(book, fileRecord.blob, savedPos);
+      } else {
+        colBtn.style.display = 'none';
+        await this.openReflowableFoliate(book, fileRecord.blob, savedPos);
+      }
+
+      const latest = await this.getScopedPosition(bookHash);
+      const restore =
+        latest && savedPos && Number(latest.updatedAt) > Number(savedPos.updatedAt || 0)
+          ? latest
+          : savedPos || latest;
+      if (restore && (!savedPos || positionMeaningfullyChanged(savedPos, restore))) {
+        await this.repositionOpenBook(book, restore);
+      }
+      this.seedFromRecord(restore);
+      this.ignoreCaptureUntil = Date.now() + 500;
+      this.lastOpenedLocalAt = Date.now();
+      empty.style.display = 'none';
+    } catch (err) {
+      console.error('Error rendering document:', err);
+      document.getElementById('pdf-scroll-container').style.display = 'none';
+      document.getElementById('foliate-container').style.display = 'none';
+      empty.style.display = 'flex';
+      document.getElementById('startup-title').textContent = 'Error opening ' + book.fileName;
+      document.getElementById('startup-subtitle').textContent = String(
+        (err && (err.stack || err.message)) || err,
+      );
+    } finally {
+      this.openingBook = false;
+      this.positionCaptureSuspended = false;
+    }
+    if (this.activeFormat === 'pdf' && this.pdfDoc) this.updateVirtualizedPdfPages();
+    if (
+      !this.currentVolatileState &&
+      this.activeFormat !== 'pdf' &&
+      this.foliateView &&
+      this.foliateView.rendition
+    ) {
+      const location = this.foliateView.rendition.currentLocation();
+      if (location && location.start) {
+        this.captureReadingPosition({
+          format: this.activeFormat,
+          locator: {
+            type: 'cfi',
+            cfi: location.start.cfi,
+            index: location.start.index || 0,
+          },
+          displayPosition: 'EPUB • 0%',
+          percentage: 0,
+        });
+      }
+    }
+    this.renderLibraryGrid();
+  }
+
+  async repositionOpenBook(book, record) {
+    if (!book || !record) return;
+    if (book.format === 'pdf') {
+      const mode = (record.locator && record.locator.viewMode) || 'single';
+      if (!this.pdfDoc || mode !== this.pdfViewMode) {
+        this.pdfViewMode = mode;
+        const colBtn = document.getElementById('btn-toggle-pdf-cols');
+        if (colBtn)
+          colBtn.textContent = mode === 'two-col' ? 'Layout: 2-Col Paper' : 'Layout: Full Page';
+        const fileRecord = await this.db.getByFolder(
+          STORE.files,
+          this.activeFolderId,
+          book.bookHash,
+        );
+        if (fileRecord && fileRecord.blob)
+          await this.openPdfContinuous(book, fileRecord.blob, record);
+        return;
+      }
+      this.jumpToPdfLocation(
+        (record.locator && record.locator.page) || 1,
+        (record.locator && record.locator.offsetY) || 0,
+        (record.locator && record.locator.column) || 0,
+      );
+      return;
+    }
+    if (this.foliateView && record.locator && record.locator.cfi) {
+      await this.foliateView.goTo(record.locator.cfi);
+    }
+  }
+
+  async openPdfContinuous(book, blob, savedPos) {
+    if (!pdfjsLib) throw new Error('PDF.js failed to load.');
+    const pdfContainer = document.getElementById('pdf-scroll-container');
+    const foliateContainer = document.getElementById('foliate-container');
+    foliateContainer.style.display = 'none';
+    pdfContainer.style.display = 'flex';
+    pdfContainer.innerHTML = '';
+    this.foliateView = null;
+    this.pdfRenderedPages.clear();
+    this.pdfRenderingPages.clear();
+    this.pdfPageViewports = {};
+
+    const arrayBuffer = await blob.arrayBuffer();
+    this.pdfDoc = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    const totalPages = this.pdfDoc.numPages;
+    const isTwoCol = this.pdfViewMode === 'two-col';
+    const targetWidth = Math.min(window.innerWidth - (isTwoCol ? 48 : 24), 920);
+
+    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+      const page = await this.pdfDoc.getPage(pageNum);
+      const unscaled = page.getViewport({ scale: 1 });
+      if (!isTwoCol) {
+        const scale = targetWidth / unscaled.width;
+        const viewport = page.getViewport({ scale: scale });
+        const slotKey = pageNum + ':0';
+        this.pdfPageViewports[slotKey] = {
+          pageNum: pageNum,
+          col: 0,
+          viewport: viewport,
+          cssWidth: viewport.width,
+          cssHeight: viewport.height,
+        };
+        pdfContainer.appendChild(
+          this.createPdfSlot(
+            slotKey,
+            pageNum,
+            0,
+            viewport.width,
+            viewport.height,
+            'Page ' + pageNum,
+          ),
+        );
+      } else {
+        const sliceFraction = 0.43;
+        const scale = targetWidth / (unscaled.width * sliceFraction);
+        const fullScaledHeight = unscaled.height * scale;
+        const fullScaledWidth = unscaled.width * scale;
+        for (let col = 0; col <= 1; col++) {
+          const startFrac = col === 0 ? 0.08 : 0.49;
+          const viewport = page.getViewport({
+            scale: scale,
+            offsetX: -(fullScaledWidth * startFrac),
+          });
+          const slotKey = pageNum + ':' + col;
+          this.pdfPageViewports[slotKey] = {
+            pageNum: pageNum,
+            col: col,
+            viewport: viewport,
+            cssWidth: targetWidth,
+            cssHeight: fullScaledHeight,
+          };
+          const label = 'Page ' + pageNum + ' (' + (col === 0 ? 'Left Col' : 'Right Col') + ')';
+          pdfContainer.appendChild(
+            this.createPdfSlot(slotKey, pageNum, col, targetWidth, fullScaledHeight, label),
+          );
+        }
+      }
+    }
+
+    await this.populatePdfOutline();
+    await waitFrames(2);
+    const startPage = (savedPos && savedPos.locator && savedPos.locator.page) || 1;
+    const startCol = isTwoCol ? (savedPos && savedPos.locator && savedPos.locator.column) || 0 : 0;
+    const startOffsetY = (savedPos && savedPos.locator && savedPos.locator.offsetY) || 0;
+    this.jumpToPdfLocation(startPage, startOffsetY, startCol);
+    pdfContainer.focus({ preventScroll: true });
+  }
+
+  createPdfSlot(slotKey, pageNum, col, width, height, label) {
+    const slot = document.createElement('div');
+    slot.className = 'pdf-page-slot';
+    slot.id = 'pdf-page-slot-' + slotKey;
+    slot.dataset.slotKey = slotKey;
+    slot.dataset.pageNumber = String(pageNum);
+    slot.dataset.column = String(col);
+    slot.style.width = Math.floor(width) + 'px';
+    slot.style.height = Math.floor(height) + 'px';
+    slot.textContent = label;
+    return slot;
+  }
+
+  jumpToPdfLocation(pageNumber, offsetY = 0, col = 0) {
+    const pdfContainer = document.getElementById('pdf-scroll-container');
+    const activeCol = this.pdfViewMode === 'two-col' ? col : 0;
+    const slot =
+      document.getElementById('pdf-page-slot-' + pageNumber + ':' + activeCol) ||
+      document.getElementById('pdf-page-slot-' + pageNumber + ':0');
+    if (!slot) return;
+    pdfContainer.scrollTop = slot.offsetTop + slot.clientHeight * offsetY;
+    this.updateVirtualizedPdfPages();
+  }
+
+  updateVirtualizedPdfPages() {
+    if (!this.pdfDoc || this.activeFormat !== 'pdf') return;
+    const pdfContainer = document.getElementById('pdf-scroll-container');
+    const scrollTop = pdfContainer.scrollTop;
+    const viewportCenter = scrollTop + pdfContainer.clientHeight * 0.3;
+    const slots = Array.from(pdfContainer.querySelectorAll('.pdf-page-slot'));
+    let activeIdx = 0;
+    let currentPage = 1;
+    let currentCol = 0;
+    let offsetY = 0;
+    let foundSlot = false;
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      const top = slot.offsetTop;
+      const height = slot.clientHeight;
+      if (viewportCenter >= top && viewportCenter <= top + height) {
+        activeIdx = i;
+        currentPage = Number(slot.dataset.pageNumber);
+        currentCol = Number(slot.dataset.column || 0);
+        offsetY = Math.max(0, Math.min(1, (scrollTop - top) / height));
+        foundSlot = true;
+        break;
+      }
+    }
+    if (!foundSlot && slots.length) {
+      activeIdx = 0;
+      for (let i = 0; i < slots.length; i++) {
+        if (slots[i].offsetTop <= viewportCenter) activeIdx = i;
+      }
+      const slot = slots[activeIdx];
+      currentPage = Number(slot.dataset.pageNumber);
+      currentCol = Number(slot.dataset.column || 0);
+      const height = slot.clientHeight || 1;
+      offsetY = Math.max(0, Math.min(1, (scrollTop - slot.offsetTop) / height));
+    }
+
+    const totalPages = this.pdfDoc.numPages;
+    const maxScroll = Math.max(1, pdfContainer.scrollHeight - pdfContainer.clientHeight);
+    const percentage = Math.max(0, Math.min(1, scrollTop / maxScroll));
+    const pctInt = Math.round(percentage * 100);
+    const colLabel = this.pdfViewMode === 'two-col' ? ' (Col ' + (currentCol + 1) + ')' : '';
+    const displayPosition =
+      'Page ' + currentPage + colLabel + ' of ' + totalPages + ' (' + pctInt + '%)';
+    this.updatePositionReadout(
+      displayPosition,
+      percentage,
+      'Page ' + currentPage + ' / ' + totalPages,
+    );
+    this.captureReadingPosition({
+      format: 'pdf',
+      locator: {
+        type: 'pdf-scroll',
+        viewMode: this.pdfViewMode,
+        page: currentPage,
+        column: currentCol,
+        totalPages: totalPages,
+        offsetY: Number(offsetY.toFixed(4)),
+      },
+      displayPosition: displayPosition,
+      percentage: Number(percentage.toFixed(5)),
+    });
+
+    const minIdx = Math.max(0, activeIdx - 3);
+    const maxIdx = Math.min(slots.length - 1, activeIdx + 3);
+    const activeKeys = new Set();
+    for (let i = minIdx; i <= maxIdx; i++) activeKeys.add(slots[i].dataset.slotKey);
+    for (const renderedKey of Array.from(this.pdfRenderedPages)) {
+      if (activeKeys.has(renderedKey)) continue;
+      const oldSlot = document.getElementById('pdf-page-slot-' + renderedKey);
+      if (oldSlot) {
+        const pageNum = oldSlot.dataset.pageNumber;
+        const colNum = oldSlot.dataset.column;
+        oldSlot.innerHTML =
+          this.pdfViewMode === 'two-col'
+            ? 'Page ' + pageNum + ' (' + (colNum === '0' ? 'Left Col' : 'Right Col') + ')'
+            : 'Page ' + pageNum;
+      }
+      this.pdfRenderedPages.delete(renderedKey);
+    }
+    for (const slotKey of activeKeys) {
+      if (!this.pdfRenderedPages.has(slotKey) && !this.pdfRenderingPages.has(slotKey)) {
+        this.renderSinglePdfPage(slotKey);
+      }
+    }
+  }
+
+  async renderSinglePdfPage(slotKey) {
+    this.pdfRenderingPages.add(slotKey);
+    try {
+      const meta = this.pdfPageViewports[slotKey];
+      if (!meta || !this.pdfDoc) return;
+      const page = await this.pdfDoc.getPage(meta.pageNum);
+      const slot = document.getElementById('pdf-page-slot-' + slotKey);
+      if (!slot) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.floor(meta.cssWidth * dpr);
+      canvas.height = Math.floor(meta.cssHeight * dpr);
+      const ctx = canvas.getContext('2d');
+      ctx.scale(dpr, dpr);
+      await page.render({ canvasContext: ctx, viewport: meta.viewport }).promise;
+      slot.innerHTML = '';
+      slot.appendChild(canvas);
+      this.pdfRenderedPages.add(slotKey);
+    } catch (err) {
+      console.warn('PDF slot ' + slotKey + ' render error:', err);
+    } finally {
+      this.pdfRenderingPages.delete(slotKey);
+    }
+  }
+
+  async populatePdfOutline() {
+    const drawer = document.getElementById('toc-drawer');
+    drawer.innerHTML = '';
+    try {
+      const outline = await this.pdfDoc.getOutline();
+      if (!outline || outline.length === 0) {
+        drawer.innerHTML = '<div class="toc-item">No Table of Contents in this PDF</div>';
+        return;
+      }
+      for (const item of outline) {
+        const row = document.createElement('div');
+        row.className = 'toc-item';
+        row.textContent = item.title;
+        row.onclick = async () => {
+          try {
+            let dest = item.dest;
+            if (typeof dest === 'string') dest = await this.pdfDoc.getDestination(dest);
+            if (Array.isArray(dest) && dest[0]) {
+              const pageIndex = await this.pdfDoc.getPageIndex(dest[0]);
+              this.jumpToPdfLocation(pageIndex + 1, 0);
+              document.getElementById('fullscreen-menu').classList.remove('open');
+            }
+          } catch (err) {
+            console.warn('Outline navigation failed:', err);
+          }
+        };
+        drawer.appendChild(row);
+      }
+    } catch (_) {}
+  }
+
+  async openReflowableFoliate(book, blob, savedPos) {
+    if (!window.ePub) throw new Error('epub.js failed to load.');
+    const pdfContainer = document.getElementById('pdf-scroll-container');
+    const foliateContainer = document.getElementById('foliate-container');
+    pdfContainer.style.display = 'none';
+    foliateContainer.style.display = 'block';
+    foliateContainer.innerHTML = '';
+    this.pdfDoc = null;
+    this.epubLocationsReady = false;
+
+    const arrayBuffer = await blob.arrayBuffer();
+    const epubBook = window.ePub(arrayBuffer);
+    await epubBook.ready;
+
+    const viewerDiv = document.createElement('div');
+    viewerDiv.style.width = '100%';
+    viewerDiv.style.height = '100%';
+    foliateContainer.appendChild(viewerDiv);
+
+    const rendition = epubBook.renderTo(viewerDiv, {
+      width: '100%',
+      height: '100%',
+      flow: 'scrolled-doc',
+      manager: 'default',
+      allowScriptedContent: false,
+    });
+
+    let isChapterTransitioning = false;
+    let pendingScrollToBottom = false;
+    const handleEdgeWheel = (event) => {
+      if (isChapterTransitioning) return;
+      const scroller = viewerDiv.querySelector('.epub-container');
+      if (!scroller) return;
+      const atTop = scroller.scrollTop <= 2;
+      const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+      if (atTop && event.deltaY < -40) {
+        isChapterTransitioning = true;
+        pendingScrollToBottom = true;
+        Promise.resolve(rendition.prev()).finally(() => {
+          setTimeout(() => {
+            isChapterTransitioning = false;
+          }, 450);
+        });
+      } else if (atBottom && event.deltaY > 40) {
+        isChapterTransitioning = true;
+        pendingScrollToBottom = false;
+        Promise.resolve(rendition.next()).finally(() => {
+          setTimeout(() => {
+            isChapterTransitioning = false;
+          }, 450);
+        });
+      }
+    };
+    viewerDiv.addEventListener('wheel', handleEdgeWheel, { passive: true });
+    rendition.hooks.content.register((contents) => {
+      contents.document.addEventListener('wheel', handleEdgeWheel, { passive: true });
+    });
+
+    this.foliateView = {
+      book: epubBook,
+      rendition: rendition,
+      next: () => rendition.next(),
+      prev: () => rendition.prev(),
+      goTo: (target) => rendition.display(target),
+      goToFraction: (fraction) => {
+        if (epubBook.locations && epubBook.locations.total > 0) {
+          const cfi = epubBook.locations.cfiFromPercentage(fraction);
+          if (cfi) rendition.display(cfi);
+        }
+      },
+    };
+
+    const nav = await epubBook.loaded.navigation;
+    const drawer = document.getElementById('toc-drawer');
+    drawer.innerHTML = '';
+    const toc = (nav && nav.toc) || [];
+    if (toc.length === 0) {
+      drawer.innerHTML = '<div class="toc-item">No Table of Contents available</div>';
+    } else {
+      for (const item of toc) {
+        const row = document.createElement('div');
+        row.className = 'toc-item';
+        row.textContent = item.label.trim();
+        row.onclick = () => {
+          rendition.display(item.href);
+          document.getElementById('fullscreen-menu').classList.remove('open');
+        };
+        drawer.appendChild(row);
+      }
+    }
+
+    epubBook.locations
+      .generate(1024)
+      .then(() => {
+        this.epubLocationsReady = true;
+        const currentLoc = rendition.currentLocation();
+        if (!currentLoc || !currentLoc.start) return;
+        const pct = epubBook.locations.percentageFromCfi(currentLoc.start.cfi) || 0;
+        const pctInt = Math.round(pct * 100);
+        const displayPosition = 'EPUB • ' + pctInt + '%';
+        this.updatePositionReadout(displayPosition, pct, pctInt + '%');
+        this.captureReadingPosition({
+          format: book.format,
+          locator: {
+            type: 'cfi',
+            cfi: currentLoc.start.cfi,
+            index: currentLoc.start.index || 0,
+          },
+          displayPosition: displayPosition,
+          percentage: Number(Number(pct).toFixed(5)),
+        });
+      })
+      .catch(() => {});
+
+    rendition.on('rendered', () => {
+      if (!pendingScrollToBottom) return;
+      pendingScrollToBottom = false;
+      requestAnimationFrame(() => {
+        const scroller = viewerDiv.querySelector('.epub-container');
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      });
+    });
+
+    rendition.on('relocated', (location) => {
+      const cfi = location && location.start ? location.start.cfi : null;
+      let pct = null;
+      if (cfi && epubBook.locations && epubBook.locations.total > 0) {
+        pct = epubBook.locations.percentageFromCfi(cfi);
+      }
+      if (typeof pct !== 'number') pct = location && location.start ? location.start.percentage : 0;
+      if (typeof pct !== 'number') pct = 0;
+      pct = Number(Number(pct).toFixed(5));
+      const pctInt = Math.round(pct * 100);
+      const displayPosition = 'EPUB • ' + pctInt + '%';
+      this.updatePositionReadout(displayPosition, pct, pctInt + '%');
+      this.captureReadingPosition({
+        format: book.format,
+        locator: {
+          type: 'cfi',
+          cfi: cfi,
+          index: location && location.start ? location.start.index || 0 : 0,
+        },
+        displayPosition: displayPosition,
+        percentage: pct,
+      });
+    });
+
+    if (savedPos && savedPos.locator && savedPos.locator.cfi)
+      await rendition.display(savedPos.locator.cfi);
+    else await rendition.display();
+    foliateContainer.focus({ preventScroll: true });
+  }
+
+  updatePositionReadout(displayPosition, percentage, cornerText) {
+    const readout = document.getElementById('scrubber-readout');
+    if (readout && displayPosition) readout.textContent = displayPosition;
+    const scrub = document.getElementById('quick-scrubber');
+    if (scrub && document.activeElement !== scrub) {
+      scrub.value = String(Math.round(Number(percentage || 0) * 1000));
+    }
+    const corner = document.getElementById('top-right-page-indicator');
+    if (corner && cornerText) corner.textContent = cornerText;
+  }
+
+  renderLibraryGrid() {
+    const grid = document.getElementById('library-grid');
+    if (!grid) return;
+    grid.innerHTML = '';
+    if (this.libraryBooks.size === 0) {
+      grid.innerHTML =
+        '<div style="color: var(--muted);">No supported documents found in folder yet.</div>';
+      return;
+    }
+
+    for (const [bookHash, book] of this.libraryBooks.entries()) {
+      const card = document.createElement('div');
+      card.className = 'book-card' + (bookHash === this.activeBookHash ? ' active-book' : '');
+      card.onclick = () => this.openBook(bookHash);
+
+      const thumbWrap = document.createElement('div');
+      thumbWrap.className = 'thumb-wrapper';
+      if (book.thumbnailDataUrl) {
+        const img = document.createElement('img');
+        img.src = book.thumbnailDataUrl;
+        img.alt = book.fileName;
+        thumbWrap.appendChild(img);
+      } else {
+        const placeholder = document.createElement('div');
+        placeholder.className = 'thumb-placeholder';
+        placeholder.textContent = String(book.format || 'file').toUpperCase();
+        thumbWrap.appendChild(placeholder);
+      }
+
+      const badge = document.createElement('span');
+      badge.className = 'cache-badge' + (book.cached ? ' cached' : '');
+      badge.textContent = book.cached ? 'Offline Ready' : 'Not cached';
+      thumbWrap.appendChild(badge);
+
+      const body = document.createElement('div');
+      body.className = 'card-body';
+      const displayTitle = book.title || cleanFallbackTitle(book.fileName);
+      const title = document.createElement('div');
+      title.className = 'book-title';
+      title.textContent = displayTitle;
+      title.title = displayTitle + ' (' + book.fileName + ')';
+      const posText = document.createElement('div');
+      posText.className = 'book-pos-text';
+      posText.textContent = (book.position && book.position.displayPosition) || 'Unread (0%)';
+      const track = document.createElement('div');
+      track.className = 'progress-track';
+      const fill = document.createElement('div');
+      fill.className = 'progress-fill';
+      fill.style.width = Math.round(((book.position && book.position.percentage) || 0) * 100) + '%';
+      track.appendChild(fill);
+      body.appendChild(title);
+      body.appendChild(posText);
+      body.appendChild(track);
+      card.appendChild(thumbWrap);
+      card.appendChild(body);
+      grid.appendChild(card);
+    }
+  }
+
+  openFullscreenMenu() {
+    document.getElementById('fullscreen-menu').classList.add('open');
+    this.renderLibraryGrid();
+  }
+
+  async openFolderModal() {
+    document.getElementById('folder-modal').classList.add('open');
+    document.getElementById('btn-close-folder-modal').style.display = this.activeFolderId
+      ? ''
+      : 'none';
+    const listEl = document.getElementById('drive-folder-list');
+    listEl.innerHTML =
+      '<div style="padding:14px;color:var(--muted);">Loading folders from Google Drive...</div>';
+    try {
+      const res = await this.drive.callAppsScript('listFolders', null);
+      listEl.innerHTML = '';
+      for (const folder of res.folders) {
+        const row = document.createElement('div');
+        row.className = 'folder-row';
+        const name = document.createElement('span');
+        name.textContent = folder.name;
+        const select = document.createElement('span');
+        select.style.color = 'var(--muted)';
+        select.textContent = 'Select';
+        row.appendChild(name);
+        row.appendChild(select);
+        row.onclick = () => this.selectLibraryFolder(folder.id, folder.name);
+        listEl.appendChild(row);
+      }
+    } catch (err) {
+      listEl.innerHTML = '';
+      const message = document.createElement('div');
+      message.style.padding = '14px';
+      message.style.color = '#f87171';
+      message.textContent = 'Could not list folders: ' + (err && err.message ? err.message : err);
+      listEl.appendChild(message);
+    }
+  }
+
+  async selectLibraryFolder(folderId, folderName) {
+    await this.checkpointVolatilePositionToLocal();
+    const nextId = folderId.trim();
+    if (this.activeFolderId && this.activeFolderId !== nextId) {
+      await this.syncWithDrive({ reason: 'folder-change' }).catch(() => {});
+    }
+
+    this.activeFolderId = nextId;
+    this.activeFolderName = folderName || 'Selected Folder';
+    this.stateFileId = null;
+    this.lastRemoteState = null;
+    this.lastEtag = null;
+    this.lastOpenedLocalAt = 0;
+    this.activeBookHash = null;
+    this.activeFormat = null;
+    this.currentVolatileState = null;
+    this.lastLocalSavedSignature = null;
+    this.sessionMovedAt = 0;
+    this.pdfDoc = null;
+    this.foliateView = null;
+    this.libraryBooks.clear();
+
+    await this.db.setConfig('activeFolderId', this.activeFolderId);
+    await this.db.setConfig('activeFolderName', this.activeFolderName);
+    await this.db.setConfig('activeBookHash', null);
+
+    document.getElementById('active-folder-badge').textContent = this.activeFolderName;
+    document.getElementById('folder-modal').classList.remove('open');
+    document.getElementById('pdf-scroll-container').style.display = 'none';
+    document.getElementById('pdf-scroll-container').innerHTML = '';
+    document.getElementById('foliate-container').style.display = 'none';
+    document.getElementById('foliate-container').innerHTML = '';
+    document.getElementById('active-doc-controls').style.display = 'none';
+    document.getElementById('top-right-page-indicator').style.display = 'none';
+    this.openFullscreenMenu();
+
+    try {
+      await this.discoverAndSyncLibrary({ isInitialSync: false });
+    } catch (err) {
+      console.warn('Folder sync failed:', err);
+      this.setSyncStatus('Offline - using saved books');
+    }
+  }
+
+  bindUIEvents() {
+    document.getElementById('menu-fab').onclick = () => this.openFullscreenMenu();
+    document.getElementById('btn-close-menu').onclick = () => {
+      document.getElementById('fullscreen-menu').classList.remove('open');
+    };
+    document.getElementById('btn-change-folder').onclick = () => this.openFolderModal();
+    document.getElementById('btn-close-folder-modal').onclick = () => {
+      if (!this.activeFolderId) return;
+      document.getElementById('folder-modal').classList.remove('open');
+    };
+    document.getElementById('btn-use-folder-id').onclick = () => {
+      const val = document.getElementById('direct-folder-id-input').value.trim();
+      if (!val) return;
+      this.selectLibraryFolder(val, 'Folder (' + val.slice(0, 8) + '...)');
+    };
+    document.getElementById('btn-create-folder').onclick = async () => {
+      const nameInput = document.getElementById('new-folder-name-input');
+      const name = nameInput.value.trim();
+      if (!name) return;
+      const btn = document.getElementById('btn-create-folder');
+      btn.textContent = 'Creating...';
+      try {
+        const created = await this.drive.callAppsScript('createLibraryFolder', null, name);
+        nameInput.value = '';
+        await this.selectLibraryFolder(created.id, created.name);
+      } catch (err) {
+        alert('Error creating folder: ' + (err && err.message ? err.message : err));
+      } finally {
+        btn.textContent = '+ Create Folder';
+      }
+    };
+    document.getElementById('btn-sync-now').onclick = () => {
+      this.syncWithDrive({ reason: 'manual' }).catch(() => {});
+    };
+    document.getElementById('btn-toggle-toc').onclick = () => {
+      document.getElementById('toc-drawer').classList.toggle('open');
+    };
+    document.getElementById('btn-toggle-pdf-cols').onclick = async () => {
+      if (this.activeFormat !== 'pdf' || !this.activeBookHash || !this.currentVolatileState) return;
+      const nextMode = this.pdfViewMode === 'two-col' ? 'single' : 'two-col';
+      this.captureReadingPosition({
+        format: 'pdf',
+        force: true,
+        locator: Object.assign({}, this.currentVolatileState.locator, { viewMode: nextMode }),
+        displayPosition: this.currentVolatileState.displayPosition,
+        percentage: this.currentVolatileState.percentage,
+      });
+      await this.checkpointVolatilePositionToLocal();
+      this.pdfViewMode = nextMode;
+      const colBtn = document.getElementById('btn-toggle-pdf-cols');
+      colBtn.textContent = nextMode === 'two-col' ? 'Layout: 2-Col Paper' : 'Layout: Full Page';
+      const book = this.libraryBooks.get(this.activeBookHash);
+      const fileRecord = await this.db.getByFolder(
+        STORE.files,
+        this.activeFolderId,
+        this.activeBookHash,
+      );
+      const savedPos = await this.getScopedPosition(this.activeBookHash);
+      if (!book || !fileRecord || !fileRecord.blob) return;
+      this.positionCaptureSuspended = true;
+      try {
+        await this.openPdfContinuous(book, fileRecord.blob, savedPos);
+        this.seedFromRecord(savedPos);
+        this.ignoreCaptureUntil = Date.now() + 500;
+      } finally {
+        this.positionCaptureSuspended = false;
+      }
+      this.updateVirtualizedPdfPages();
+    };
+
+    const scrubber = document.getElementById('quick-scrubber');
+    scrubber.addEventListener('change', () => {
+      const fraction = Number(scrubber.value) / 1000;
+      if (this.activeFormat === 'pdf' && this.pdfDoc) {
+        const pdfContainer = document.getElementById('pdf-scroll-container');
+        const maxScroll = Math.max(1, pdfContainer.scrollHeight - pdfContainer.clientHeight);
+        pdfContainer.scrollTop = fraction * maxScroll;
+        this.updateVirtualizedPdfPages();
+      } else if (this.foliateView) {
+        this.foliateView.goToFraction(fraction);
+      }
+    });
+
+    const pdfContainer = document.getElementById('pdf-scroll-container');
+    let scrollRaf = null;
+    pdfContainer.addEventListener(
+      'scroll',
+      () => {
+        if (scrollRaf) return;
+        scrollRaf = requestAnimationFrame(() => {
+          scrollRaf = null;
+          this.updateVirtualizedPdfPages();
+        });
+      },
+      { passive: true },
+    );
+
+    window.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        document.getElementById('fullscreen-menu').classList.toggle('open');
+        return;
+      }
+      if (this.activeFormat !== 'pdf' && this.foliateView) {
+        if (event.key === 'ArrowRight' || event.key === 'PageDown') this.foliateView.next();
+        if (event.key === 'ArrowLeft' || event.key === 'PageUp') this.foliateView.prev();
+      }
+    });
+  }
+}
+
+async function boot() {
+  try {
+    const app = new ReaderApp();
+    await app.start();
+  } catch (err) {
+    console.error('Reader startup error:', err);
+    if (typeof window.bootLog === 'function') {
+      window.bootLog('Startup failed: ' + ((err && (err.stack || err.message)) || err));
+    }
+    const title = document.getElementById('startup-title');
+    const subtitle = document.getElementById('startup-subtitle');
+    if (title) title.textContent = 'Startup Error';
+    if (subtitle) subtitle.textContent = String((err && (err.stack || err.message)) || err);
+  }
+}

@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Drive Web Reader</title>
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"
+    />
+    <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/epubjs@0.3.93/dist/epub.min.js"></script>
+    <style>
+      <?!= include('styles'); ?>
+    </style>
+  </head>
+  <body>
+    <!-- Main Distraction-Free Reading Viewport -->
+    <main id="reader-viewport" tabindex="0">
+      <!-- Persistent Top-Right Page Indicator -->
+      <div id="top-right-page-indicator">Page 1 / 1</div>
+      <div id="empty-reader-state">
+        <h2 id="startup-title">Initializing Reader...</h2>
+        <p id="startup-subtitle">Checking local IndexedDB cache and Google Drive library.</p>
+        <ol id="boot-log"></ol>
+      </div>
+
+      <!-- Continuous Scroll PDF Container -->
+      <div id="pdf-scroll-container" tabindex="0"></div>
+
+      <!-- EPUB container -->
+      <div id="foliate-container" tabindex="0"></div>
+    </main>
+
+    <!-- Single Bottom-Left Floating Button -->
+    <button id="menu-fab" title="Open Library & Controls (Esc)">
+      <svg
+        width="20"
+        height="20"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+      >
+        <line x1="3" y1="6" x2="21" y2="6"></line>
+        <line x1="3" y1="12" x2="21" y2="12"></line>
+        <line x1="3" y1="18" x2="21" y2="18"></line>
+      </svg>
+    </button>
+
+    <!-- Full-Screen Overlay Menu -->
+    <section id="fullscreen-menu">
+      <header class="menu-topbar">
+        <div class="topbar-left">
+          <span class="folder-badge" id="active-folder-badge">No Folder Selected</span>
+          <button class="btn" id="btn-change-folder">Change Folder</button>
+          <button class="btn btn-primary" id="btn-sync-now">Sync Now</button>
+          <span class="status-pill" id="sync-status-text">Not synced yet</span>
+        </div>
+        <div class="topbar-right">
+          <span class="status-pill" id="offline-cache-status">Offline Cache: 0/0</span>
+          <button class="btn" id="btn-close-menu">Close Menu (Esc)</button>
+        </div>
+      </header>
+
+      <!-- Active Document Quick Scrubber & Table of Contents -->
+      <div id="active-doc-controls">
+        <div class="scrubber-row">
+          <span class="scrubber-label" id="scrubber-readout">Page 1 of 1 (0%)</span>
+          <input type="range" id="quick-scrubber" min="0" max="1000" value="0" />
+          <button class="btn" id="btn-toggle-pdf-cols" style="display: none">
+            Layout: Full Page
+          </button>
+          <button class="btn" id="btn-toggle-toc">Table of Contents</button>
+        </div>
+        <div id="toc-drawer"></div>
+      </div>
+
+      <!-- Library Grid -->
+      <div class="menu-content">
+        <div id="library-grid"></div>
+      </div>
+    </section>
+
+    <!-- First-Run / Folder Selection & Creation Modal -->
+    <div id="folder-modal">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>Select or Create Library Folder</h3>
+          <button class="btn" id="btn-close-folder-modal">Close</button>
+        </div>
+        <p class="hint">
+          Choose the Google Drive folder containing your PDFs and EPUBs, or paste a folder id.
+        </p>
+        <div class="input-row">
+          <input
+            type="text"
+            id="direct-folder-id-input"
+            class="text-input"
+            placeholder="Paste a folder ID"
+          />
+          <button class="btn btn-primary" id="btn-use-folder-id">Use Folder ID</button>
+        </div>
+        <div class="folder-list" id="drive-folder-list">
+          <div style="padding: 14px; color: var(--muted); font-size: 13px">
+            Loading folders from Drive...
+          </div>
+        </div>
+        <div class="input-row">
+          <input
+            type="text"
+            id="new-folder-name-input"
+            class="text-input"
+            placeholder="New Library Folder Name..."
+          />
+          <button class="btn" id="btn-create-folder">+ Create Folder</button>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      window.bootLog = function (step) {
+        var log = document.getElementById('boot-log');
+        if (!log) return;
+        var now = new Date();
+        var stamp = [now.getHours(), now.getMinutes(), now.getSeconds()]
+          .map(function (part) {
+            return String(part).padStart(2, '0');
+          })
+          .join(':');
+        var item = document.createElement('li');
+        item.textContent = stamp + '  ' + step;
+        log.appendChild(item);
+        log.scrollTop = log.scrollHeight;
+      };
+      window.bootLog('Page is on screen.');
+      window.addEventListener('error', function (event) {
+        window.bootLog('Script error: ' + (event.message || 'unknown error'));
+        window.bootLog(
+          'at ' +
+            (event.filename || 'inline script') +
+            ':' +
+            (event.lineno || 0) +
+            ':' +
+            (event.colno || 0),
+        );
+        if (event.error && event.error.stack) window.bootLog(String(event.error.stack));
+        var scripts = document.getElementsByTagName('script');
+        for (var i = 0; i < scripts.length; i++) {
+          var text = scripts[i].text || '';
+          var at = text.indexOf('&lt;');
+          if (at === -1) continue;
+          window.bootLog(
+            'Script ' +
+              (i + 1) +
+              ' has an escaped < near: ' +
+              text.slice(Math.max(0, at - 60), at + 60).replace(/\s+/g, ' '),
+          );
+        }
+      });
+      window.addEventListener('unhandledrejection', function (event) {
+        var reason = event.reason;
+        window.bootLog(
+          'Unhandled error: ' +
+            ((reason && (reason.stack || reason.message)) || reason || 'unknown'),
+        );
+      });
+      window.setTimeout(function () {
+        if (!window.__readerScriptStarted) {
+          window.bootLog('The reader script has not started. A script above it may be blocked.');
+        }
+      }, 8000);
+    </script>
+    <script>
+      (() => {
+        'use strict';
+        <?!= include('client-storage'); ?>
+        <?!= include('client-drive'); ?>
+        <?!= include('client-app'); ?>
+        <?!= include('client-sync'); ?>
+        boot();
+      })();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,25 @@
+{
+  // scriptId: Apps Script editor → Project settings (gear) → Script ID.
+  // It is also the id in the editor URL:
+  // https://script.google.com/home/projects/<scriptId>/edit
+  "scriptId": "",
+
+  // Local directory clasp pushes. Leave this as src.
+  "rootDir": "src",
+
+  // deploymentId: the versioned web app (/exec). ./deploy.sh updates this URL.
+  // Apps Script editor → Deploy → Manage deployments → copy the Deployment ID.
+  // It is also the path segment in:
+  // https://script.google.com/macros/s/<deploymentId>/exec
+  // Leave this empty the first time. ./deploy.sh creates a deployment and prints the id to paste here.
+  "deploymentId": "",
+
+  // devDeploymentId: the head deployment (/dev). ./deploy.sh --dev only pushes code;
+  // this URL then serves that latest save. It is not a versioned release.
+  // Apps Script editor → Deploy → Test deployments → copy the Deployment ID.
+  // Or run `npx clasp list-deployments` and copy the id marked @HEAD.
+  // The URL ends in /dev, and only people who can edit the script can open it:
+  // https://script.google.com/macros/s/<devDeploymentId>/dev
+  // Leave this empty to let ./deploy.sh --dev look up the @HEAD deployment.
+  "devDeploymentId": ""
+}

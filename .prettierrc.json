@@ -1,0 +1,24 @@
+{
+  "printWidth": 100,
+  "singleQuote": true,
+  "overrides": [
+    {
+      "files": "src/*.gs",
+      "options": {
+        "parser": "babel"
+      }
+    },
+    {
+      "files": "src/client-*.html",
+      "options": {
+        "parser": "babel"
+      }
+    },
+    {
+      "files": "src/styles.html",
+      "options": {
+        "parser": "css"
+      }
+    }
+  ]
+}

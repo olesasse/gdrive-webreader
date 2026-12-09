@@ -1,0 +1,150 @@
+/**
+ * Apps Script bridge and Drive REST client.
+ * State writes send If-Match when an ETag is available.
+ */
+const DRIVE_API_BASE = 'https://' + 'www.googleapis.com';
+const KEEPALIVE_BYTE_LIMIT = 60000;
+function pickStateFile(files) {
+  const stateFiles = (files || []).filter((file) => file && file.name === '_reader_state.json');
+  stateFiles.sort((a, b) => Date.parse(b.modifiedTime || 0) - Date.parse(a.modifiedTime || 0));
+  return stateFiles[0] || null;
+}
+function httpError(message, status) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+class DriveClient {
+  constructor() {
+    this.accessToken = null;
+    this.tokenFetchedAt = 0;
+  }
+  callAppsScript(fnName, ...args) {
+    return new Promise((resolve, reject) => {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        reject(new Error('Apps Script runtime not detected.'));
+        return;
+      }
+      const runner = google.script.run.withSuccessHandler(resolve).withFailureHandler((err) => {
+        const message = err && err.message ? err.message : String(err);
+        reject(new Error(message));
+      });
+      runner[fnName](...args);
+    });
+  }
+  async getValidToken() {
+    const now = Date.now();
+    if (this.accessToken && now - this.tokenFetchedAt < 45 * 60 * 1000) {
+      return this.accessToken;
+    }
+    this.accessToken = await this.callAppsScript('getOAuthToken');
+    this.tokenFetchedAt = Date.now();
+    return this.accessToken;
+  }
+  async fetchWithAuth(url, options = {}) {
+    const token = await this.getValidToken();
+    const headers = new Headers(options.headers || {});
+    headers.set('Authorization', 'Bearer ' + token);
+    const res = await fetch(url, Object.assign({}, options, { headers: headers }));
+    if (res.status === 401) {
+      this.accessToken = null;
+      const freshToken = await this.getValidToken();
+      headers.set('Authorization', 'Bearer ' + freshToken);
+      return fetch(url, Object.assign({}, options, { headers: headers }));
+    }
+    return res;
+  }
+  async listFolderContents(folderId) {
+    const files = [];
+    let pageToken = '';
+    const safeId = String(folderId).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    let pages = 0;
+    do {
+      const q = encodeURIComponent("'" + safeId + "' in parents and trashed = false");
+      const fields = encodeURIComponent(
+        'nextPageToken,files(id,name,mimeType,md5Checksum,size,modifiedTime,thumbnailLink)',
+      );
+      let url = DRIVE_API_BASE + '/drive/v3/files?q=' + q + '&fields=' + fields + '&pageSize=1000';
+      if (pageToken) url += '&pageToken=' + encodeURIComponent(pageToken);
+      const res = await this.fetchWithAuth(url);
+      if (!res.ok) throw httpError('Drive list failed: ' + res.status, res.status);
+      const data = await res.json();
+      files.push.apply(files, data.files || []);
+      pageToken = data.nextPageToken || '';
+      pages += 1;
+    } while (pageToken && pages < 50);
+    return files;
+  }
+  async downloadBlob(fileId) {
+    const url = DRIVE_API_BASE + '/drive/v3/files/' + encodeURIComponent(fileId) + '?alt=media';
+    const res = await this.fetchWithAuth(url);
+    if (!res.ok) throw httpError('File download failed (' + res.status + ')', res.status);
+    return res.blob();
+  }
+  async downloadJson(fileId) {
+    const url = DRIVE_API_BASE + '/drive/v3/files/' + encodeURIComponent(fileId) + '?alt=media';
+    const res = await this.fetchWithAuth(url);
+    if (!res.ok) throw httpError('JSON download failed (' + res.status + ')', res.status);
+    return res.json();
+  }
+  /**
+   * ETag first, then contents. A stale ETag makes the later If-Match fail
+   * with 412, which is safe. Reading the ETag after the body is not.
+   */
+  async downloadState(fileId) {
+    const etag = await this.fetchStateEtag(fileId);
+    const data = await this.downloadJson(fileId);
+    return { data: data, etag: etag };
+  }
+  async fetchStateEtag(fileId) {
+    const metaUrl = DRIVE_API_BASE + '/drive/v3/files/' + encodeURIComponent(fileId) + '?fields=id';
+    const metaRes = await this.fetchWithAuth(metaUrl);
+    if (!metaRes.ok) throw httpError('State metadata failed: ' + metaRes.status, metaRes.status);
+    const fromBrowser = metaRes.headers.get('ETag');
+    if (fromBrowser) return fromBrowser;
+    try {
+      const viaScript = await this.callAppsScript('readStateEtag', fileId);
+      if (viaScript && viaScript.etag) return viaScript.etag;
+    } catch (err) {
+      console.warn('ETag lookup failed:', err);
+    }
+    return null;
+  }
+  async patchJsonFile(fileId, payloadObj, options = {}) {
+    const url =
+      DRIVE_API_BASE + '/upload/drive/v3/files/' + encodeURIComponent(fileId) + '?uploadType=media';
+    const headers = { 'Content-Type': 'application/json' };
+    if (options.etag) headers['If-Match'] = options.etag;
+    const res = await this.fetchWithAuth(url, {
+      method: 'PATCH',
+      headers: headers,
+      body: JSON.stringify(payloadObj),
+      keepalive: !!options.keepalive,
+    });
+    if (!res.ok) throw httpError('Failed patching state JSON: ' + res.status, res.status);
+    const responseEtag = res.headers.get('ETag');
+    let body = null;
+    try {
+      body = await res.json();
+    } catch (_) {}
+    return { body: body, etag: responseEtag || options.etag || null };
+  }
+  /**
+   * Unload path. Uses the token already in memory and does not wait on
+   * IndexedDB or a token refresh. No-ops when the body would exceed the
+   * keepalive limit.
+   */
+  patchKeepalive(fileId, payloadObj, etag) {
+    if (!this.accessToken || !fileId || !etag) return false;
+    const body = JSON.stringify(payloadObj);
+    if (body.length > KEEPALIVE_BYTE_LIMIT) return false;
+    const headers = new Headers();
+    headers.set('Authorization', 'Bearer ' + this.accessToken);
+    headers.set('Content-Type', 'application/json');
+    headers.set('If-Match', etag);
+    const url =
+      DRIVE_API_BASE + '/upload/drive/v3/files/' + encodeURIComponent(fileId) + '?uploadType=media';
+    fetch(url, { method: 'PATCH', headers: headers, body: body, keepalive: true }).catch(() => {});
+    return true;
+  }
+}
