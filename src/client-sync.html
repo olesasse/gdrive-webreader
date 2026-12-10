@@ -1,8 +1,10 @@
 /**
  * Per-book last-write-wins sync.
- * A newer updatedAt wins. Equal timestamps keep the remote locator.
+ * A newer updatedAt wins. The same page at the same timestamp keeps this
+ * device's offset. A different page at that timestamp keeps the remote locator.
  * Remote books this device does not know stay in the file.
  * Only books in the current folder are pushed.
+ * Drive positions are copied into IndexedDB only on the startup sync.
  */
 
 function cloneJson(value) {
@@ -126,17 +128,19 @@ function mergeReadingState(options) {
     if (local && remoteBook && localTime === remoteTime) {
       if (!inLibrary) return;
       const samePlace = !positionMeaningfullyChanged(local, remoteBook);
-      const localPct = Number(local.percentage || 0);
-      const remotePct = Number(remoteBook.percentage || 0);
-      if (samePlace && localPct > remotePct) {
+      if (samePlace) {
         const record = localRecordFrom(hash, local, meta);
         record.updatedAt = remoteTime;
         record.dirty = false;
-        const staged = remoteBookFrom(record, meta, remoteBook);
-        books[hash] = staged;
-        stagedBooks[hash] = staged;
+        const localPct = Number(local.percentage || 0);
+        const remotePct = Number(remoteBook.percentage || 0);
+        if (localPct > remotePct) {
+          const staged = remoteBookFrom(record, meta, remoteBook);
+          books[hash] = staged;
+          stagedBooks[hash] = staged;
+          needsWrite = true;
+        }
         adopted.push(record);
-        needsWrite = true;
       } else {
         adopted.push(localRecordFrom(hash, remoteBook, meta));
       }
@@ -340,7 +344,7 @@ ReaderApp.prototype.discoverAndSyncLibrary = async function ({ isInitialSync = f
     if (!seen.has(hash)) this.libraryBooks.delete(hash);
   }
   this.renderLibraryGrid();
-  await this.syncWithDrive({ reason: 'discover' });
+  await this.syncWithDrive({ reason: 'discover', adoptLocal: isInitialSync === true });
   if (!isInitialSync) {
     this.prefetchDriveThumbnails().catch(() => {});
     this.prefetchAllDocumentsOffline().catch(() => {});
@@ -367,7 +371,7 @@ ReaderApp.prototype.syncWithDrive = async function (options = {}) {
   } while (this._syncAgain);
 };
 
-ReaderApp.prototype._runSync = async function () {
+ReaderApp.prototype._runSync = async function (options) {
   if (!this.activeFolderId) return;
   await this.checkpointVolatilePositionToLocal();
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -381,19 +385,17 @@ ReaderApp.prototype._runSync = async function () {
       this.stateFileId = ensured.id;
     }
     this._lastSyncConflict = false;
-    const jumped = await this._mergeAndWrite();
+    await this._mergeAndWrite(options || {});
     if (this._lastSyncConflict) return;
-    const nowStr = formatSyncTime(new Date());
-    if (jumped) this.setSyncStatus('Position from another device at ' + nowStr);
-    else this.setSyncStatus('Synced at ' + nowStr);
+    this.setSyncStatus('Synced at ' + formatSyncTime(new Date()));
   } catch (err) {
     console.error('Sync failed:', err);
     this.setSyncStatus('Sync failed (progress saved on this device)');
   }
 };
 
-ReaderApp.prototype._mergeAndWrite = async function () {
-  let jumped = false;
+ReaderApp.prototype._mergeAndWrite = async function (options) {
+  const adoptLocal = Boolean(options && options.adoptLocal);
   for (let attempt = 0; attempt < 4; attempt++) {
     let downloaded;
     try {
@@ -427,21 +429,23 @@ ReaderApp.prototype._mergeAndWrite = async function () {
       lastOpenedLocalAt: this.lastOpenedLocalAt,
     });
 
-    for (const record of merged.adopted) {
-      const current = await this.db.getByFolder(
-        STORE.positions,
-        this.activeFolderId,
-        record.bookHash,
-      );
-      if (current && Number(current.updatedAt) > Number(record.updatedAt)) continue;
-      await this.db.putScoped(STORE.positions, this.activeFolderId, record);
-      const book = this.libraryBooks.get(record.bookHash);
-      if (book) {
-        book.position = record;
-        if (record.title && !book.title) book.title = record.title;
+    if (adoptLocal) {
+      for (const record of merged.adopted) {
+        const current = await this.db.getByFolder(
+          STORE.positions,
+          this.activeFolderId,
+          record.bookHash,
+        );
+        if (current && Number(current.updatedAt) > Number(record.updatedAt)) continue;
+        await this.db.putScoped(STORE.positions, this.activeFolderId, record);
+        const book = this.libraryBooks.get(record.bookHash);
+        if (book) {
+          book.position = record;
+          if (record.title && !book.title) book.title = record.title;
+        }
       }
+      if (merged.adopted.length) this.renderLibraryGrid();
     }
-    if (merged.adopted.length) this.renderLibraryGrid();
 
     if (
       !this.activeBookHash &&
@@ -450,12 +454,6 @@ ReaderApp.prototype._mergeAndWrite = async function () {
     ) {
       this.activeBookHash = merged.lastOpenedBookHash;
       await this.db.setConfig('activeBookHash', this.activeBookHash);
-    }
-
-    const activeAdopted = merged.adopted.find((record) => record.bookHash === this.activeBookHash);
-    if (activeAdopted) {
-      const didJump = await this.applyRemoteToOpenBook(activeAdopted);
-      if (didJump) jumped = true;
     }
 
     this.lastEtag = downloaded.etag || null;
@@ -469,7 +467,7 @@ ReaderApp.prototype._mergeAndWrite = async function () {
     };
     this.lastRemoteState = snapshot;
 
-    if (!merged.needsWrite) return jumped;
+    if (!merged.needsWrite) return;
 
     const payload = {
       schemaVersion: 1,
@@ -503,48 +501,10 @@ ReaderApp.prototype._mergeAndWrite = async function () {
       local.dirty = false;
       await this.db.put(STORE.positions, local);
     }
-    return jumped;
+    return;
   }
   this._lastSyncConflict = true;
   this.setSyncStatus('Sync conflicted (will retry)');
-  return jumped;
-};
-
-ReaderApp.prototype.applyRemoteToOpenBook = async function (record) {
-  if (!record || record.bookHash !== this.activeBookHash) return false;
-  if (this.openingBook) return false;
-  if (this.sessionMovedAt > Number(record.updatedAt || 0)) return false;
-  const book = this.libraryBooks.get(record.bookHash);
-  if (!book) return false;
-  const current = this.currentVolatileState;
-  if (
-    current &&
-    current.bookHash === record.bookHash &&
-    !positionMeaningfullyChanged(current, record)
-  ) {
-    return false;
-  }
-  const viewerOpen = book.format === 'pdf' ? !!this.pdfDoc : !!this.foliateView;
-  if (!viewerOpen) return false;
-
-  this.positionCaptureSuspended = true;
-  try {
-    await this.repositionOpenBook(book, record);
-    this.seedFromRecord(record);
-    this.ignoreCaptureUntil = Date.now() + 500;
-    const corner =
-      book.format === 'pdf'
-        ? 'Page ' + (record.locator && record.locator.page ? record.locator.page : 1)
-        : Math.round(Number(record.percentage || 0) * 100) + '%';
-    this.updatePositionReadout(
-      record.displayPosition || 'Position from another device',
-      Number(record.percentage || 0),
-      corner,
-    );
-    return true;
-  } finally {
-    this.positionCaptureSuspended = false;
-  }
 };
 
 ReaderApp.prototype.flushKeepalive = function () {

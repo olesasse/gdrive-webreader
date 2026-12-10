@@ -462,15 +462,7 @@ class ReaderApp {
         await this.openReflowableFoliate(book, fileRecord.blob, savedPos);
       }
 
-      const latest = await this.getScopedPosition(bookHash);
-      const restore =
-        latest && savedPos && Number(latest.updatedAt) > Number(savedPos.updatedAt || 0)
-          ? latest
-          : savedPos || latest;
-      if (restore && (!savedPos || positionMeaningfullyChanged(savedPos, restore))) {
-        await this.repositionOpenBook(book, restore);
-      }
-      this.seedFromRecord(restore);
+      this.seedFromRecord(savedPos);
       this.ignoreCaptureUntil = Date.now() + 500;
       this.lastOpenedLocalAt = Date.now();
       empty.style.display = 'none';
@@ -509,36 +501,6 @@ class ReaderApp {
       }
     }
     this.renderLibraryGrid();
-  }
-
-  async repositionOpenBook(book, record) {
-    if (!book || !record) return;
-    if (book.format === 'pdf') {
-      const mode = (record.locator && record.locator.viewMode) || 'single';
-      if (!this.pdfDoc || mode !== this.pdfViewMode) {
-        this.pdfViewMode = mode;
-        const colBtn = document.getElementById('btn-toggle-pdf-cols');
-        if (colBtn)
-          colBtn.textContent = mode === 'two-col' ? 'Layout: 2-Col Paper' : 'Layout: Full Page';
-        const fileRecord = await this.db.getByFolder(
-          STORE.files,
-          this.activeFolderId,
-          book.bookHash,
-        );
-        if (fileRecord && fileRecord.blob)
-          await this.openPdfContinuous(book, fileRecord.blob, record);
-        return;
-      }
-      this.jumpToPdfLocation(
-        (record.locator && record.locator.page) || 1,
-        (record.locator && record.locator.offsetY) || 0,
-        (record.locator && record.locator.column) || 0,
-      );
-      return;
-    }
-    if (this.foliateView && record.locator && record.locator.cfi) {
-      await this.foliateView.goTo(record.locator.cfi);
-    }
   }
 
   async openPdfContinuous(book, blob, savedPos) {

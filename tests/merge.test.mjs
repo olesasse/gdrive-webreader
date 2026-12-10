@@ -121,6 +121,41 @@ test('the same timestamp keeps the remote locator', () => {
   assert.equal(merged.stagedBooks.a, undefined);
 });
 
+test('the same page and timestamp keep the local offset', () => {
+  const merged = api.mergeReadingState({
+    remoteState: {
+      books: {
+        a: {
+          format: 'pdf',
+          locator: pdfLocator(3, 0.1),
+          percentage: 0.5,
+          updatedAt: 100,
+          displayPosition: 'remote',
+        },
+      },
+    },
+    localPositions: [
+      {
+        bookHash: 'a',
+        format: 'pdf',
+        locator: pdfLocator(3, 0.12),
+        percentage: 0.4,
+        updatedAt: 100,
+        displayPosition: 'local',
+      },
+    ],
+    libraryBooks: library,
+    deviceId: 'me',
+    activeBookHash: null,
+    lastOpenedLocalAt: 0,
+  });
+
+  assert.equal(merged.adopted[0].locator.page, 3);
+  assert.equal(merged.adopted[0].locator.offsetY, 0.12);
+  assert.equal(merged.stagedBooks.a, undefined);
+  assert.equal(merged.needsWrite, false);
+});
+
 test('a position from another folder is not pushed', () => {
   const merged = api.mergeReadingState({
     remoteState: { books: {} },

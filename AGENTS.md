@@ -16,11 +16,11 @@ Each book is keyed by its Drive `md5Checksum` (or file id when no checksum is av
 Progress is written in four steps:
 
 1. **While you read**, the current location is kept in memory and written to IndexedDB about a second after it changes.
-2. **About once a minute**, and when you press **Sync Now**, hide the tab, or come back to it, this browser merges with `_reader_state.json`. For each book the newer `updatedAt` wins. The same timestamp keeps the copy already in Drive, unless both locators match and this browser has a higher percentage. Books only another device has read stay in the file. A write sends the file's `ETag` as `If-Match` and, on a conflict, reads and merges again.
-3. **On startup and when the browser fires `online`**, the folder is listed again and the same merge runs. `offline` stops Drive writes and leaves the local positions dirty.
+2. **About once a minute**, and when you press **Sync Now**, hide the tab, or come back to it, this browser merges with `_reader_state.json` and uploads this device's positions. Those merges do not replace the positions saved on this device, and they do not move an open book. For each book the newer `updatedAt` wins in the file. The same timestamp on the same page keeps this device's offset. A different page at that timestamp keeps the copy already in Drive. A higher percentage at the same place is written from this browser. Books only another device has read stay in the file. A write sends the file's `ETag` as `If-Match` and, on a conflict, reads and merges again.
+3. **On startup**, before a book is opened, that merge also copies Drive positions into the local database. A newer `updatedAt` from Drive replaces the local position. The same page at the same timestamp keeps this device's offset. Coming back **online** lists the folder and uploads again, and does not copy positions back down. `offline` stops Drive writes and leaves the local positions dirty.
 4. **When the page is unloading**, a compact keepalive PATCH is sent only if this tab already has the file `ETag` and a merged copy in memory. It updates the open book and leaves every other book in place. If there is no `ETag` yet, the unload write is skipped.
 
-If this book is open and another device has a newer position that this session has not moved past, the reader jumps there and says so. A position you moved to more recently is kept.
+An open book stays where this session left it. Another device's newer position is applied the next time the app starts.
 
 `_reader_state.json` looks like this:
 
