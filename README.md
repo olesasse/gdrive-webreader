@@ -24,6 +24,7 @@ While reading:
 
 - The button at the bottom left opens the library. **Escape** toggles it.
 - **Sync Now** merges with Drive immediately. It does not overwrite a newer remote position.
+- The top-right percent opens the EPUB chapter list. For a PDF with an outline, the page badge opens the same list. The current chapter is highlighted, and choosing a chapter jumps there.
 - **Contents** opens the PDF outline or EPUB table of contents.
 - For PDFs, **Layout** switches between full page and two-column paper. That choice is stored with the position.
 - For EPUBs, **Left / Right** or **Page Up / Page Down** move between chapters. Scrolling past the top or bottom of a chapter does the same.

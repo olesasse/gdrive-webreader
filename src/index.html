@@ -18,7 +18,19 @@
     <!-- Main Distraction-Free Reading Viewport -->
     <main id="reader-viewport" tabindex="0">
       <!-- Persistent Top-Right Page Indicator -->
-      <div id="top-right-page-indicator">Page 1 / 1</div>
+      <button
+        id="top-right-page-indicator"
+        type="button"
+        aria-haspopup="listbox"
+        aria-expanded="false"
+        aria-controls="chapter-dropdown"
+        aria-disabled="true"
+        title="Chapters"
+      >
+        <span id="top-right-page-label">Page 1 / 1</span>
+        <span id="top-right-page-caret" aria-hidden="true"></span>
+      </button>
+      <div id="chapter-dropdown" role="listbox" aria-label="Chapters"></div>
       <div id="empty-reader-state">
         <h2 id="startup-title">Initializing Reader...</h2>
         <p id="startup-subtitle">Checking local IndexedDB cache and Google Drive library.</p>

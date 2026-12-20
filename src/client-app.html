@@ -35,6 +35,8 @@ class ReaderApp {
 
     this.foliateView = null;
     this.epubLocationsReady = false;
+    this.chapters = [];
+    this.currentChapterIndex = -1;
 
     this.currentVolatileState = null;
     this.lastLocalSavedSignature = null;
@@ -411,6 +413,7 @@ class ReaderApp {
 
     this.activeBookHash = bookHash;
     this.activeFormat = book.format;
+    this.resetChapters();
     await this.db.setConfig('activeBookHash', bookHash);
 
     const empty = document.getElementById('empty-reader-state');
@@ -448,7 +451,7 @@ class ReaderApp {
       book.position = savedPos;
       document.getElementById('fullscreen-menu').classList.remove('open');
       document.getElementById('active-doc-controls').style.display = 'flex';
-      document.getElementById('top-right-page-indicator').style.display = 'block';
+      document.getElementById('top-right-page-indicator').style.display = 'flex';
 
       const colBtn = document.getElementById('btn-toggle-pdf-cols');
       if (book.format === 'pdf') {
@@ -653,6 +656,7 @@ class ReaderApp {
       percentage,
       'Page ' + currentPage + ' / ' + totalPages,
     );
+    this.setCurrentPdfChapter(currentPage);
     this.captureReadingPosition({
       format: 'pdf',
       locator: {
@@ -723,19 +727,25 @@ class ReaderApp {
       const outline = await this.pdfDoc.getOutline();
       if (!outline || outline.length === 0) {
         drawer.innerHTML = '<div class="toc-item">No Table of Contents in this PDF</div>';
+        this.setChapters([]);
         return;
       }
+      this.setChapters(await this.flattenPdfOutline(outline, 0, []));
+      const currentPage =
+        (this.currentVolatileState &&
+          this.currentVolatileState.locator &&
+          this.currentVolatileState.locator.page) ||
+        1;
+      this.setCurrentPdfChapter(currentPage);
       for (const item of outline) {
         const row = document.createElement('div');
         row.className = 'toc-item';
         row.textContent = item.title;
         row.onclick = async () => {
           try {
-            let dest = item.dest;
-            if (typeof dest === 'string') dest = await this.pdfDoc.getDestination(dest);
-            if (Array.isArray(dest) && dest[0]) {
-              const pageIndex = await this.pdfDoc.getPageIndex(dest[0]);
-              this.jumpToPdfLocation(pageIndex + 1, 0);
+            const page = await this.resolvePdfDestPage(item.dest);
+            if (page) {
+              this.jumpToPdfLocation(page, 0);
               document.getElementById('fullscreen-menu').classList.remove('open');
             }
           } catch (err) {
@@ -744,7 +754,9 @@ class ReaderApp {
         };
         drawer.appendChild(row);
       }
-    } catch (_) {}
+    } catch (_) {
+      this.setChapters([]);
+    }
   }
 
   async openReflowableFoliate(book, blob, savedPos) {
@@ -823,6 +835,7 @@ class ReaderApp {
     const drawer = document.getElementById('toc-drawer');
     drawer.innerHTML = '';
     const toc = (nav && nav.toc) || [];
+    this.setChapters(this.flattenEpubToc(toc, 0, []));
     if (toc.length === 0) {
       drawer.innerHTML = '<div class="toc-item">No Table of Contents available</div>';
     } else {
@@ -831,8 +844,7 @@ class ReaderApp {
         row.className = 'toc-item';
         row.textContent = item.label.trim();
         row.onclick = () => {
-          rendition.display(item.href);
-          document.getElementById('fullscreen-menu').classList.remove('open');
+          this.jumpToChapter({ href: item.href });
         };
         drawer.appendChild(row);
       }
@@ -844,6 +856,7 @@ class ReaderApp {
         this.epubLocationsReady = true;
         const currentLoc = rendition.currentLocation();
         if (!currentLoc || !currentLoc.start) return;
+        this.setCurrentEpubChapter(currentLoc.start.href);
         const pct = epubBook.locations.percentageFromCfi(currentLoc.start.cfi) || 0;
         const pctInt = Math.round(pct * 100);
         const displayPosition = 'EPUB • ' + pctInt + '%';
@@ -872,6 +885,7 @@ class ReaderApp {
 
     rendition.on('relocated', (location) => {
       const cfi = location && location.start ? location.start.cfi : null;
+      this.setCurrentEpubChapter(location && location.start ? location.start.href : null);
       let pct = null;
       if (cfi && epubBook.locations && epubBook.locations.total > 0) {
         pct = epubBook.locations.percentageFromCfi(cfi);
@@ -897,6 +911,8 @@ class ReaderApp {
     if (savedPos && savedPos.locator && savedPos.locator.cfi)
       await rendition.display(savedPos.locator.cfi);
     else await rendition.display();
+    const openedLoc = rendition.currentLocation();
+    if (openedLoc && openedLoc.start) this.setCurrentEpubChapter(openedLoc.start.href);
     foliateContainer.focus({ preventScroll: true });
   }
 
@@ -907,8 +923,217 @@ class ReaderApp {
     if (scrub && document.activeElement !== scrub) {
       scrub.value = String(Math.round(Number(percentage || 0) * 1000));
     }
-    const corner = document.getElementById('top-right-page-indicator');
+    const corner = document.getElementById('top-right-page-label');
     if (corner && cornerText) corner.textContent = cornerText;
+  }
+
+  resetChapters() {
+    this.chapters = [];
+    this.currentChapterIndex = -1;
+    this.closeChapterDropdown();
+    this.setChapterControlsEnabled(false);
+    const dropdown = document.getElementById('chapter-dropdown');
+    if (dropdown) dropdown.innerHTML = '';
+  }
+
+  setChapterControlsEnabled(enabled) {
+    const indicator = document.getElementById('top-right-page-indicator');
+    if (!indicator) return;
+    indicator.classList.toggle('has-chapters', Boolean(enabled));
+    indicator.setAttribute('aria-disabled', enabled ? 'false' : 'true');
+    if (!enabled) {
+      indicator.setAttribute('aria-expanded', 'false');
+      this.closeChapterDropdown();
+    }
+  }
+
+  setChapters(chapters) {
+    this.chapters = Array.isArray(chapters) ? chapters : [];
+    this.currentChapterIndex = -1;
+    this.setChapterControlsEnabled(this.chapters.length > 0);
+    this.renderChapterDropdown();
+  }
+
+  normalizeChapterHref(href) {
+    let value = String(href || '');
+    try {
+      value = decodeURIComponent(value);
+    } catch (_) {}
+    return value.split('#')[0].replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  }
+
+  chapterHrefsMatch(left, right) {
+    const a = this.normalizeChapterHref(left);
+    const b = this.normalizeChapterHref(right);
+    if (!a || !b) return false;
+    return a === b || a.endsWith('/' + b) || b.endsWith('/' + a);
+  }
+
+  flattenEpubToc(items, depth, out) {
+    const list = out || [];
+    for (const item of items || []) {
+      const label = String((item && item.label) || '').trim();
+      if (label) {
+        list.push({
+          label: label,
+          depth: depth || 0,
+          href: item.href || null,
+          page: null,
+        });
+      }
+      if (item && item.subitems && item.subitems.length) {
+        this.flattenEpubToc(item.subitems, (depth || 0) + 1, list);
+      }
+    }
+    return list;
+  }
+
+  async resolvePdfDestPage(dest) {
+    if (!this.pdfDoc || dest == null) return null;
+    let resolved = dest;
+    if (typeof resolved === 'string') resolved = await this.pdfDoc.getDestination(resolved);
+    if (Array.isArray(resolved) && resolved[0]) {
+      return (await this.pdfDoc.getPageIndex(resolved[0])) + 1;
+    }
+    return null;
+  }
+
+  async flattenPdfOutline(items, depth, out) {
+    const list = out || [];
+    for (const item of items || []) {
+      let page = null;
+      try {
+        page = await this.resolvePdfDestPage(item && item.dest);
+      } catch (_) {}
+      const label = String((item && item.title) || '').trim();
+      if (label) {
+        list.push({
+          label: label,
+          depth: depth || 0,
+          href: null,
+          page: page,
+        });
+      }
+      if (item && item.items && item.items.length) {
+        await this.flattenPdfOutline(item.items, (depth || 0) + 1, list);
+      }
+    }
+    return list;
+  }
+
+  findCurrentEpubChapterIndex(href) {
+    const current = this.normalizeChapterHref(href);
+    if (!current) return this.currentChapterIndex;
+    let found = -1;
+    for (let i = 0; i < this.chapters.length; i++) {
+      if (this.chapterHrefsMatch(this.chapters[i].href, current)) {
+        found = i;
+        break;
+      }
+    }
+    return found;
+  }
+
+  findCurrentPdfChapterIndex(page) {
+    let found = -1;
+    const currentPage = Number(page) || 0;
+    for (let i = 0; i < this.chapters.length; i++) {
+      const chapterPage = this.chapters[i].page;
+      if (chapterPage != null && chapterPage <= currentPage) found = i;
+    }
+    return found;
+  }
+
+  setCurrentChapterIndex(index) {
+    const next = Number.isInteger(index) ? index : -1;
+    if (next === this.currentChapterIndex) return;
+    this.currentChapterIndex = next;
+    this.renderChapterDropdown();
+  }
+
+  setCurrentEpubChapter(href) {
+    this.setCurrentChapterIndex(this.findCurrentEpubChapterIndex(href));
+  }
+
+  setCurrentPdfChapter(page) {
+    if (this.activeFormat !== 'pdf' || this.chapters.length === 0) return;
+    this.setCurrentChapterIndex(this.findCurrentPdfChapterIndex(page));
+  }
+
+  renderChapterDropdown() {
+    const dropdown = document.getElementById('chapter-dropdown');
+    if (!dropdown) return;
+    dropdown.innerHTML = '';
+    if (this.chapters.length === 0) return;
+    this.chapters.forEach((chapter, index) => {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'chapter-item' + (index === this.currentChapterIndex ? ' current' : '');
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', index === this.currentChapterIndex ? 'true' : 'false');
+      row.style.paddingLeft = 10 + (chapter.depth || 0) * 12 + 'px';
+      row.textContent = chapter.label;
+      row.onclick = (event) => {
+        event.stopPropagation();
+        this.jumpToChapter(chapter);
+      };
+      dropdown.appendChild(row);
+    });
+    if (dropdown.classList.contains('open')) this.scrollCurrentChapterIntoView();
+  }
+
+  scrollCurrentChapterIntoView() {
+    const dropdown = document.getElementById('chapter-dropdown');
+    if (!dropdown) return;
+    const current = dropdown.querySelector('.chapter-item.current');
+    if (current && typeof current.scrollIntoView === 'function') {
+      current.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  positionChapterDropdown() {
+    const indicator = document.getElementById('top-right-page-indicator');
+    const dropdown = document.getElementById('chapter-dropdown');
+    if (!indicator || !dropdown) return;
+    const rect = indicator.getBoundingClientRect();
+    dropdown.style.top = Math.round(rect.bottom + 6) + 'px';
+    dropdown.style.right = Math.round(window.innerWidth - rect.right) + 'px';
+  }
+
+  openChapterDropdown() {
+    if (this.chapters.length === 0) return;
+    const indicator = document.getElementById('top-right-page-indicator');
+    const dropdown = document.getElementById('chapter-dropdown');
+    if (!indicator || !dropdown) return;
+    this.renderChapterDropdown();
+    this.positionChapterDropdown();
+    dropdown.classList.add('open');
+    indicator.setAttribute('aria-expanded', 'true');
+    this.scrollCurrentChapterIntoView();
+  }
+
+  closeChapterDropdown() {
+    const indicator = document.getElementById('top-right-page-indicator');
+    const dropdown = document.getElementById('chapter-dropdown');
+    if (dropdown) dropdown.classList.remove('open');
+    if (indicator) indicator.setAttribute('aria-expanded', 'false');
+  }
+
+  toggleChapterDropdown() {
+    const dropdown = document.getElementById('chapter-dropdown');
+    if (dropdown && dropdown.classList.contains('open')) this.closeChapterDropdown();
+    else this.openChapterDropdown();
+  }
+
+  jumpToChapter(chapter) {
+    if (!chapter) return;
+    if (this.activeFormat === 'pdf' && chapter.page) {
+      this.jumpToPdfLocation(chapter.page, 0);
+    } else if (this.foliateView && chapter.href) {
+      this.foliateView.goTo(chapter.href);
+    }
+    this.closeChapterDropdown();
+    document.getElementById('fullscreen-menu').classList.remove('open');
   }
 
   renderLibraryGrid() {
@@ -971,6 +1196,7 @@ class ReaderApp {
   }
 
   openFullscreenMenu() {
+    this.closeChapterDropdown();
     document.getElementById('fullscreen-menu').classList.add('open');
     this.renderLibraryGrid();
   }
@@ -1043,6 +1269,7 @@ class ReaderApp {
     document.getElementById('foliate-container').innerHTML = '';
     document.getElementById('active-doc-controls').style.display = 'none';
     document.getElementById('top-right-page-indicator').style.display = 'none';
+    this.resetChapters();
     this.openFullscreenMenu();
 
     try {
@@ -1054,6 +1281,22 @@ class ReaderApp {
   }
 
   bindUIEvents() {
+    const pageIndicator = document.getElementById('top-right-page-indicator');
+    pageIndicator.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (!pageIndicator.classList.contains('has-chapters')) return;
+      this.toggleChapterDropdown();
+    });
+    document.addEventListener('click', (event) => {
+      const dropdown = document.getElementById('chapter-dropdown');
+      if (!dropdown || !dropdown.classList.contains('open')) return;
+      if (dropdown.contains(event.target) || pageIndicator.contains(event.target)) return;
+      this.closeChapterDropdown();
+    });
+    window.addEventListener('resize', () => {
+      const dropdown = document.getElementById('chapter-dropdown');
+      if (dropdown && dropdown.classList.contains('open')) this.positionChapterDropdown();
+    });
     document.getElementById('menu-fab').onclick = () => this.openFullscreenMenu();
     document.getElementById('btn-close-menu').onclick = () => {
       document.getElementById('fullscreen-menu').classList.remove('open');
@@ -1152,6 +1395,11 @@ class ReaderApp {
 
     window.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
+        const dropdown = document.getElementById('chapter-dropdown');
+        if (dropdown && dropdown.classList.contains('open')) {
+          this.closeChapterDropdown();
+          return;
+        }
         document.getElementById('fullscreen-menu').classList.toggle('open');
         return;
       }
